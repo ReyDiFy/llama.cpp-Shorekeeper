@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Usage: bash verify-moe-ssd-reader.sh <plain-binary> [<asan-binary>] [<tsan-binary>]
+# Writes verify.log. Exit 0 only if every expectation below holds.
+BIN="${1:?plain binary}"; ASAN="${2:-}"; TSAN="${3:-}"
+LOG=verify.log
+: > "$LOG"
+FAILS=0
+
+run() { # name, expected_exit, regex, args...
+  local name=$1 want=$2 rx=$3; shift 3
+  local out rc
+  out=$("$BIN" "$@" 2>&1); rc=$?
+  { echo "### $name  (args: $*)  exit=$rc"; echo "$out"; echo; } >> "$LOG"
+  if [ "$rc" -ne "$want" ]; then echo "FAIL $name: exit $rc, wanted $want"; FAILS=$((FAILS+1)); return; fi
+  if ! grep -Eq "$rx" <<<"$out"; then echo "FAIL $name: output lacks /$rx/"; FAILS=$((FAILS+1)); return; fi
+  echo "ok   $name"
+}
+
+FACTS="/home/kuchibachisa/moe-ssd-bench/facts/model_facts.json"
+
+# Normal cases (exit 0, output contains "ALL CHECKS PASSED")
+run exact         0 'ALL CHECKS PASSED'                      --case=exact --facts="$FACTS"
+run synthetic     0 'ALL CHECKS PASSED'                      --case=synthetic --size=64
+run concurrency   0 'ALL CHECKS PASSED'                      --case=concurrency
+run errors        0 'ALL CHECKS PASSED'                      --case=errors
+run fallback      0 'ALL CHECKS PASSED'                      --case=fallback
+run cache         0 'ALL CHECKS PASSED'                      --case=cache
+run throughput    0 'ALL CHECKS PASSED'                      --case=throughput
+
+# Mutation cases (exit 1, distinct mutation message per mode)
+run mut-ignore-skew        1 'MUTATION DETECTED \(mode=ignore-skew\)'        --case=mutations --mutate=ignore-skew
+run mut-no-pread-loop      1 'MUTATION DETECTED \(mode=no-pread-loop\)'      --case=mutations --mutate=no-pread-loop
+run mut-fail-staging-alloc 1 'MUTATION DETECTED \(mode=fail-staging-alloc\)' --case=mutations --mutate=fail-staging-alloc
+
+# ASan runs
+if [ -n "$ASAN" ]; then
+  # Normal cases with ASan (should pass without sanitizer errors)
+  for c in exact synthetic concurrency errors fallback cache throughput; do
+    if [ "$c" = "exact" ]; then
+      out=$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 "$ASAN" --case=$c --facts="$FACTS" 2>&1); rc=$?
+    elif [ "$c" = "synthetic" ]; then
+      out=$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 "$ASAN" --case=$c --size=64 2>&1); rc=$?
+    else
+      out=$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 "$ASAN" --case=$c 2>&1); rc=$?
+    fi
+    { echo "### asan-$c exit=$rc"; echo "$out"; } >> "$LOG"
+    if [ $rc -eq 0 ] && ! grep -q 'Sanitizer' <<<"$out"; then
+      echo "ok   asan-$c (clean)"
+    else
+      echo "FAIL asan-$c"; FAILS=$((FAILS+1))
+    fi
+  done
+
+  # Mutation cases with ASan (must exit 1 for their own reason, no leaks)
+  for m in ignore-skew no-pread-loop fail-staging-alloc; do
+    out=$(ASAN_OPTIONS=detect_leaks=1 "$ASAN" --case=mutations --mutate=$m 2>&1); rc=$?
+    { echo "### asan-mut-$m exit=$rc"; echo "$out"; } >> "$LOG"
+    if [ $rc -eq 1 ] && ! grep -q 'Sanitizer' <<<"$out" && grep -q "MUTATION DETECTED (mode=$m)" <<<"$out"; then
+      echo "ok   asan-mut-$m (clean failure, no leak)"
+    else
+      echo "FAIL asan-mut-$m"; FAILS=$((FAILS+1))
+    fi
+  done
+fi
+
+# TSan runs (OpenMP must be off for TSan)
+if [ -n "$TSAN" ]; then
+  for c in exact synthetic concurrency errors fallback cache; do
+    if [ "$c" = "exact" ]; then
+      out=$(TSAN_OPTIONS=halt_on_error=0 "$TSAN" --case=$c --facts="$FACTS" 2>&1); rc=$?
+    elif [ "$c" = "synthetic" ]; then
+      out=$(TSAN_OPTIONS=halt_on_error=0 "$TSAN" --case=$c --size=64 2>&1); rc=$?
+    else
+      out=$(TSAN_OPTIONS=halt_on_error=0 "$TSAN" --case=$c 2>&1); rc=$?
+    fi
+    { echo "### tsan-$c exit=$rc"; echo "$out"; } >> "$LOG"
+    if [ $rc -eq 0 ] && ! grep -q 'WARNING: ThreadSanitizer' <<<"$out"; then
+      echo "ok   tsan-$c (clean)"
+    else
+      echo "FAIL tsan-$c"; FAILS=$((FAILS+1))
+    fi
+  done
+
+  for m in ignore-skew no-pread-loop fail-staging-alloc; do
+    out=$(TSAN_OPTIONS=halt_on_error=0 "$TSAN" --case=mutations --mutate=$m 2>&1); rc=$?
+    { echo "### tsan-mut-$m exit=$rc"; echo "$out"; } >> "$LOG"
+    if [ $rc -eq 1 ] && ! grep -q 'WARNING: ThreadSanitizer' <<<"$out" && grep -q "MUTATION DETECTED (mode=$m)" <<<"$out"; then
+      echo "ok   tsan-mut-$m (clean failure, no race)"
+    else
+      echo "FAIL tsan-mut-$m"; FAILS=$((FAILS+1))
+    fi
+  done
+fi
+
+echo "failures=$FAILS (details in $LOG)"
+[ "$FAILS" -eq 0 ]

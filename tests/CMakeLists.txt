@@ -378,6 +378,29 @@ llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 llama_build_and_test(test-moe-ssd-sync.cpp LINK ggml Threads::Threads)
 
+# Phase 04: MoE SSD direct reader tests
+# Build test with test-only hooks and minimal dependencies (no ggml, just Threads + nlohmann_json)
+# Compile the reader source directly with LLAMA_MOE_SSD_TESTING for test hooks
+add_executable(test-moe-ssd-reader
+    test-moe-ssd-reader.cpp
+    ${PROJECT_SOURCE_DIR}/src/llama-moe-ssd-reader.cpp
+)
+target_compile_features(test-moe-ssd-reader PRIVATE cxx_std_17)
+target_compile_definitions(test-moe-ssd-reader PRIVATE LLAMA_MOE_SSD_TESTING)
+target_link_libraries(test-moe-ssd-reader PRIVATE Threads::Threads vendor::nlohmann)
+target_include_directories(test-moe-ssd-reader PRIVATE ${PROJECT_SOURCE_DIR}/src)
+if (LLAMA_TESTS_INSTALL)
+    install(TARGETS test-moe-ssd-reader RUNTIME)
+endif()
+
+add_test(
+    NAME test-moe-ssd-reader
+    WORKING_DIRECTORY .
+    COMMAND $<TARGET_FILE:test-moe-ssd-reader>
+    --case=all
+)
+set_property(TEST test-moe-ssd-reader PROPERTY LABELS "main behavior")
+
 # Main test: --case=all runs normal, seq, batch, over; exit code decides
 llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-normal LABEL "main behavior"
     ARGS --case=all
@@ -430,6 +453,54 @@ llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-over LABEL "main behavior"
     ARGS --case=over
 )
 set_property(TEST test-moe-ssd-sync-over PROPERTY PASS_REGULAR_EXPRESSION "OVER-CAPACITY: 10 unique experts > 8 slots")
+
+# Phase 04: MoE SSD direct reader tests
+# Facts file path (can be overridden at test time)
+set(MOE_SSD_FACTS "/home/kuchibachisa/moe-ssd-bench/facts/model_facts.json")
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-exact LABEL "main behavior"
+    ARGS --case=exact --facts=${MOE_SSD_FACTS}
+)
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-synthetic LABEL "main behavior"
+    ARGS --case=synthetic
+)
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-concurrency LABEL "main behavior"
+    ARGS --case=concurrency
+)
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-errors LABEL "main behavior"
+    ARGS --case=errors
+)
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-fallback LABEL "main behavior"
+    ARGS --case=fallback
+)
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-cache LABEL "main behavior"
+    ARGS --case=cache
+)
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-throughput LABEL "main behavior"
+    ARGS --case=throughput
+)
+
+# Mutation tests (regex-only: exit code is checked by the verify script)
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-mut-ignore-skew LABEL "main behavior"
+    ARGS --case=mutations --mutate=ignore-skew
+)
+set_property(TEST test-moe-ssd-reader-mut-ignore-skew PROPERTY PASS_REGULAR_EXPRESSION "MUTATION DETECTED \\(mode=ignore-skew\\)")
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-mut-no-pread-loop LABEL "main behavior"
+    ARGS --case=mutations --mutate=no-pread-loop
+)
+set_property(TEST test-moe-ssd-reader-mut-no-pread-loop PROPERTY PASS_REGULAR_EXPRESSION "MUTATION DETECTED \\(mode=no-pread-loop\\)")
+
+llama_test(test-moe-ssd-reader NAME test-moe-ssd-reader-mut-fail-staging-alloc LABEL "main behavior"
+    ARGS --case=mutations --mutate=fail-staging-alloc
+)
+set_property(TEST test-moe-ssd-reader-mut-fail-staging-alloc PROPERTY PASS_REGULAR_EXPRESSION "MUTATION DETECTED \\(mode=fail-staging-alloc\\)")
 
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
