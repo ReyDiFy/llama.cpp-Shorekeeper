@@ -376,6 +376,60 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
+llama_build_and_test(test-moe-ssd-sync.cpp LINK ggml Threads::Threads)
+
+# Main test: --case=all runs normal, seq, batch, over; exit code decides
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-normal LABEL "main behavior"
+    ARGS --case=all
+)
+
+# Mutation controls: regex-only (exit code ignored), each with its own tag
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-skip LABEL "main behavior"
+    ARGS --case=all --mutate=skip
+)
+set_property(TEST test-moe-ssd-sync-skip PROPERTY PASS_REGULAR_EXPRESSION "CHECK-SLOTS FAILED \\(mode=skip\\)")
+
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-late LABEL "main behavior"
+    ARGS --case=all --mutate=late
+)
+set_property(TEST test-moe-ssd-sync-late PROPERTY PASS_REGULAR_EXPRESSION "CHECK-SLOTS FAILED \\(mode=late\\)")
+
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-skip-bank-fill LABEL "main behavior"
+    ARGS --case=all --mutate=skip-bank-fill
+)
+set_property(TEST test-moe-ssd-sync-skip-bank-fill PROPERTY PASS_REGULAR_EXPRESSION "CHECK-BANKBYTES FAILED \\(mode=skip-bank-fill\\)")
+
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-perturb LABEL "main behavior"
+    ARGS --case=all --mutate=perturb
+)
+set_property(TEST test-moe-ssd-sync-perturb PROPERTY PASS_REGULAR_EXPRESSION "CHECK-OUTPUT FAILED \\(mode=perturb\\)")
+
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-no-invalidate LABEL "main behavior"
+    ARGS --case=all --mutate=no-invalidate
+)
+set_property(TEST test-moe-ssd-sync-no-invalidate PROPERTY PASS_REGULAR_EXPRESSION "CHECK-INVARIANT FAILED \\(mode=no-invalidate\\)")
+
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-ref LABEL "main behavior"
+    ARGS --case=all --mutate=ref
+)
+set_property(TEST test-moe-ssd-sync-ref PROPERTY PASS_REGULAR_EXPRESSION "CHECK-OUTPUT FAILED \\(mode=ref\\)")
+
+# Seq and batch counters (also covered by --case=all, but separate for explicit counters)
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-seq LABEL "main behavior"
+    ARGS --case=seq
+)
+set_property(TEST test-moe-ssd-sync-seq PROPERTY PASS_REGULAR_EXPRESSION "case seq: checks=[1-9][0-9]* hits=4 misses=12 evictions=4 ok")
+
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-batch LABEL "main behavior"
+    ARGS --case=batch
+)
+set_property(TEST test-moe-ssd-sync-batch PROPERTY PASS_REGULAR_EXPRESSION "case batch: checks=[1-9][0-9]* hits=0 misses=8 evictions=0 ok")
+
+# Over-capacity
+llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-over LABEL "main behavior"
+    ARGS --case=over
+)
+set_property(TEST test-moe-ssd-sync-over PROPERTY PASS_REGULAR_EXPRESSION "OVER-CAPACITY: 10 unique experts > 8 slots")
 
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
