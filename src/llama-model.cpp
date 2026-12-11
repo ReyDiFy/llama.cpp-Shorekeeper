@@ -418,6 +418,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
 }
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params) {
+    if (params.moe_experts_ondisk && params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        throw std::runtime_error("moe_experts_ondisk is not supported with LLAMA_SPLIT_MODE_TENSOR");
+    }
+
     llama_model * model = llama_model_mapping(arch, params);
 
     if (model != nullptr) {
@@ -1502,6 +1506,9 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    bool moe_experts_ondisk = false;
+    llama_moe_expert_index expert_index;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -1867,6 +1874,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const bool use_mmap_buffer = true;
 
+    if (params.moe_experts_ondisk) {
+        // -ngl > 0 is an explicit request, and auto (-1) means all layers when a GPU device exists
+        const bool has_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
+        if (params.n_gpu_layers > 0 || (has_gpu && n_gpu_layers > 0)) {
+            throw std::runtime_error("moe_experts_ondisk is not supported with GPU offload (n_gpu_layers > 0)");
+        }
+        if (split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            throw std::runtime_error("moe_experts_ondisk is not supported with LLAMA_SPLIT_MODE_TENSOR");
+        }
+        if (use_mlock) {
+            throw std::runtime_error("moe_experts_ondisk is not supported with mlock, which would pin the expert ranges");
+        }
+    }
+
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
@@ -2008,6 +2029,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     ml.done_getting_tensors();
+    ml.build_expert_index();
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
@@ -2063,8 +2085,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+        const bool no_data = ctx_key.no_data;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (!no_data && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2087,7 +2110,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         } else {
             ggml_backend_buffer_t buf;
-            if (ml.no_alloc) {
+            if (ml.no_alloc || no_data) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
@@ -2099,7 +2122,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
             }
             // lock the buffers that hold the tensors: a multi_buffer has no base, and its parts are pageable memory when pinning fails
-            if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf)) {
+            if (use_mlock && !ml.no_alloc && !no_data && ggml_backend_buffer_is_host(buf)) {
                 std::vector<ggml_backend_buffer_t> lock_bufs;
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
@@ -2174,6 +2197,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+
+    pimpl->expert_index = std::move(ml.expert_index);
+    pimpl->moe_experts_ondisk = params.moe_experts_ondisk;
 
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
@@ -2647,6 +2673,14 @@ bool llama_model::no_alloc() const {
 
 bool llama_model::no_host() const {
     return params.no_host;
+}
+
+bool llama_model::moe_experts_ondisk() const {
+    return pimpl->moe_experts_ondisk;
+}
+
+const llama_moe_expert_index & llama_model::expert_index() const {
+    return pimpl->expert_index;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -3722,6 +3756,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.moe_experts_ondisk          =*/ false,
     };
 
     return result;
@@ -4152,6 +4187,31 @@ const char * llama_model_chat_template(const llama_model * model, const char * n
 
 uint64_t llama_model_n_params(const llama_model * model) {
     return model->n_elements();
+}
+
+uint32_t llama_model_moe_expert_count(const llama_model * model) {
+    return (uint32_t) model->expert_index().entries.size();
+}
+
+bool llama_model_moe_expert_get(const llama_model * model, uint32_t index, llama_moe_expert_entry * entry) {
+    const auto & entries = model->expert_index().entries;
+    if (index >= entries.size() || entry == nullptr) {
+        return false;
+    }
+    *entry = entries[index];
+    return true;
+}
+
+const char * llama_model_moe_expert_shard(const llama_model * model, uint16_t shard) {
+    const auto & shards = model->expert_index().shards;
+    if (shard >= shards.size()) {
+        return nullptr;
+    }
+    return shards[shard].c_str();
+}
+
+uint16_t llama_model_moe_expert_shard_count(const llama_model * model) {
+    return (uint16_t) model->expert_index().shards.size();
 }
 
 bool llama_model_has_encoder(const llama_model * model) {

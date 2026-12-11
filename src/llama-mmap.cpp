@@ -738,9 +738,27 @@ struct llama_mmap::impl {
             }
         };
 
+        // a non-empty lazy_ranges disables MAP_POPULATE for the whole file, so populate the
+        // complement explicitly. MADV_POPULATE_READ is synchronous; fall back to WILLNEED.
+        auto populate = [&](size_t beg, size_t end) {
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+            const size_t page_size = sysconf(_SC_PAGESIZE);
+            beg = beg & ~(page_size - 1);
+            end = std::min((end + page_size - 1) & ~(page_size - 1), file->size());
+            if (beg >= end) {
+                return;
+            }
+            if (madvise((char *) addr + beg, end - beg, MADV_POPULATE_READ) != 0) {
+                advise(beg, end, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+            }
+#else
+            advise(beg, end, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+#endif
+        };
+
         if (prefetch > 0) {
             for (const auto & range : ranges_complement(lazy_ranges, std::min(file->size(), prefetch))) {
-                advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+                populate(range.first, range.second);
             }
         }
         for (const auto & range : lazy_ranges) {

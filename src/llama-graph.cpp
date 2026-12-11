@@ -1982,6 +1982,11 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * ids,
           ggml_tensor * slots,
                  bool   cached) const {
+    if (w != nullptr && w->data == nullptr) {
+        throw std::runtime_error(format(
+                "tensor '%s' has no data: expert weights are on disk (moe_experts_ondisk) and expert streaming is not implemented",
+                w->name));
+    }
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`

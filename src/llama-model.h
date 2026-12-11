@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_moe_expert_index;
 
 // available models
 enum llm_type {
@@ -1037,6 +1038,9 @@ struct llama_model {
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;
     bool no_host()  const;
+    bool moe_experts_ondisk() const;
+
+    const llama_moe_expert_index & expert_index() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

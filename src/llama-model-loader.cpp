@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <future>
 #include <regex>
 #include <unordered_set>
@@ -1210,14 +1212,37 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+static bool llm_tensor_is_expert(llm_tensor t) {
+    switch (t) {
+        case LLM_TENSOR_FFN_GATE_EXPS:
+        case LLM_TENSOR_FFN_UP_EXPS:
+        case LLM_TENSOR_FFN_DOWN_EXPS:
+        case LLM_TENSOR_FFN_GATE_UP_EXPS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int32_t llm_tensor_expert_kind(llm_tensor t) {
+    switch (t) {
+        case LLM_TENSOR_FFN_GATE_EXPS:    return LLAMA_MOE_EXPERT_KIND_GATE;
+        case LLM_TENSOR_FFN_UP_EXPS:      return LLAMA_MOE_EXPERT_KIND_UP;
+        case LLM_TENSOR_FFN_DOWN_EXPS:    return LLAMA_MOE_EXPERT_KIND_DOWN;
+        case LLM_TENSOR_FFN_GATE_UP_EXPS: return LLAMA_MOE_EXPERT_KIND_GATE_UP;
+        default: return -1;
+    }
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
-    bool is_lazy = false;
+    bool is_lazy    = false;
+    bool is_no_data = false;
 
-    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft, bool no_data) -> ggml_context * {
+        const ctx_key key { buft, is_lazy, no_data };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1286,6 +1311,33 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const bool is_matmul_weight = is_matmul && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !(flags & TENSOR_NO_SCALE);
         const bool is_matmul_scale  = is_matmul && tn.suffix != nullptr &&
             (strcmp(tn.suffix, "scale") == 0 || strcmp(tn.suffix, "input_scale") == 0);
+
+        if (moe_experts_ondisk && llm_tensor_is_expert(tn.tensor) && is_matmul_weight) {
+            if (t_meta->ne[2] < 1 || t_meta->ne[3] != 1) {
+                throw std::runtime_error(format("expert tensor '%s' is not a 3D per-expert tensor, cannot keep it on disk", tn.str().c_str()));
+            }
+            if ((size_t) t_meta->nb[2] * t_meta->ne[2] != ggml_nbytes(t_meta)) {
+                throw std::runtime_error(format("expert tensor '%s' has a non-contiguous expert layout, cannot keep it on disk", tn.str().c_str()));
+            }
+            if (t_meta->nb[2] > UINT32_MAX) {
+                throw std::runtime_error(format("expert tensor '%s' has an expert slice larger than 4 GiB", tn.str().c_str()));
+            }
+
+            const std::string name = tn.str();
+            if (expert_tensors.count(name) > 0) {
+                throw std::runtime_error(format("expert tensor '%s' is created twice", name.c_str()));
+            }
+            expert_tensors.emplace(name, expert_tensor_spec{
+                /*.layer              =*/ tn.bid,
+                /*.kind               =*/ llm_tensor_expert_kind(tn.tensor),
+                /*.n_expert           =*/ t_meta->ne[2],
+                /*.nbytes_per_expert  =*/ (int64_t) t_meta->nb[2],
+            });
+
+            is_no_data = true;
+            matmul_weight_bufts[name] = lazy_read::buft();
+            return lazy_read::buft();
+        }
 
         if ((flags & TENSOR_NO_SCALE) && ggml_needs_scale(t_meta->type)) {
             throw std::runtime_error(format("tensor '%s' takes no weight scale, so type %s is not supported; re-convert the model",
@@ -1485,7 +1537,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
         GGML_ASSERT(buft != nullptr);
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = ctx_for_buft(buft, is_no_data);
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
         return ret;
@@ -1523,7 +1575,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
-    ggml_context * ctx = ctx_for_buft(buft);
+    ggml_context * ctx = ctx_for_buft(buft, is_no_data);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
@@ -1588,6 +1640,103 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
+void llama_model_loader::build_expert_index() {
+    expert_index = {};
+
+    if (!moe_experts_ondisk || expert_tensors.empty()) {
+        return;
+    }
+
+    expert_index.shards.reserve(files.size());
+    for (const auto & f : files) {
+        expert_index.shards.emplace_back(f->path());
+    }
+
+    int64_t n_expert = -1;
+    int32_t n_layer  = 0;
+
+    for (const auto & [name, spec] : expert_tensors) {
+        const auto it = weights_map.find(name);
+        if (it == weights_map.end()) {
+            throw std::runtime_error(format("%s: expert tensor '%s' has no weight entry", __func__, name.c_str()));
+        }
+        const llama_tensor_weight & w = it->second;
+
+        if (w.idx >= files.size()) {
+            throw std::runtime_error(format("%s: expert tensor '%s' points at shard %u, but only %zu shards are open",
+                    __func__, name.c_str(), w.idx, files.size()));
+        }
+        if (spec.n_expert < 1 || spec.nbytes_per_expert < 1) {
+            throw std::runtime_error(format("%s: expert tensor '%s' has an invalid layout", __func__, name.c_str()));
+        }
+        if ((size_t) spec.nbytes_per_expert * (size_t) spec.n_expert != ggml_nbytes(w.tensor)) {
+            throw std::runtime_error(format("%s: expert tensor '%s' does not tile into %" PRId64 " experts of %" PRId64 " bytes",
+                    __func__, name.c_str(), spec.n_expert, spec.nbytes_per_expert));
+        }
+        if (n_expert < 0) {
+            n_expert = spec.n_expert;
+        } else if (n_expert != spec.n_expert) {
+            throw std::runtime_error(format("%s: expert tensor '%s' has %" PRId64 " experts, expected %" PRId64,
+                    __func__, name.c_str(), spec.n_expert, n_expert));
+        }
+
+        const size_t file_size = files.at(w.idx)->size();
+        for (int64_t e = 0; e < spec.n_expert; ++e) {
+            const uint64_t offs = (uint64_t) w.offs + (uint64_t) e * (uint64_t) spec.nbytes_per_expert;
+            if (offs + (uint64_t) spec.nbytes_per_expert > file_size) {
+                throw std::runtime_error(format("%s: expert %" PRId64 " of '%s' is outside shard %u (%" PRIu64 " + %" PRId64 " > %zu)",
+                        __func__, e, name.c_str(), w.idx, offs, spec.nbytes_per_expert, file_size));
+            }
+            expert_index.entries.push_back(llama_moe_expert_entry{
+                /*.shard  =*/ w.idx,
+                /*.offs   =*/ offs,
+                /*.nbytes =*/ (uint32_t) spec.nbytes_per_expert,
+                /*.layer  =*/ spec.layer,
+                /*.kind   =*/ spec.kind,
+                /*.expert =*/ (int32_t) e,
+            });
+        }
+        n_layer = std::max(n_layer, spec.layer + 1);
+    }
+
+    std::sort(expert_index.entries.begin(), expert_index.entries.end(),
+            [](const llama_moe_expert_entry & a, const llama_moe_expert_entry & b) {
+                if (a.layer  != b.layer)  { return a.layer  < b.layer; }
+                if (a.kind   != b.kind)   { return a.kind   < b.kind; }
+                return a.expert < b.expert;
+            });
+
+    // every (layer, kind) must have exactly n_expert entries
+    for (size_t i = 0; i < expert_index.entries.size(); ) {
+        const int32_t layer = expert_index.entries[i].layer;
+        const int32_t kind  = expert_index.entries[i].kind;
+        size_t j = i;
+        while (j < expert_index.entries.size() &&
+                expert_index.entries[j].layer == layer &&
+                expert_index.entries[j].kind  == kind) {
+            if (expert_index.entries[j].expert != (int32_t) (j - i)) {
+                throw std::runtime_error(format("%s: expert index gap at layer %d kind %d", __func__, layer, kind));
+            }
+            ++j;
+        }
+        if ((int64_t) (j - i) != n_expert) {
+            throw std::runtime_error(format("%s: layer %d kind %d has %zu experts, expected %" PRId64,
+                    __func__, layer, kind, j - i, n_expert));
+        }
+        i = j;
+    }
+
+    expert_index.n_expert = (int32_t) n_expert;
+    expert_index.n_layer  = n_layer;
+    for (const auto & e : expert_index.entries) {
+        expert_index.total_bytes += e.nbytes;
+    }
+
+    LLAMA_LOG_INFO("%s: expert index: %zu tensors, %zu entries, %" PRIu64 " bytes (%.2f MiB), %d layers, %" PRId64 " experts\n",
+            __func__, expert_tensors.size(), expert_index.entries.size(), expert_index.total_bytes,
+            expert_index.total_bytes / 1024.0 / 1024.0, n_layer, n_expert);
+}
+
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
@@ -1609,8 +1758,26 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
+            // ranges that must not be populated up front: on-demand tensors and on-disk experts
+            llama_mmap::ranges skip_ranges = lazy.for_file(idx);
+            for (const auto & range : expert_index.ranges_for(idx)) {
+                skip_ranges.push_back(range);
+            }
+            std::sort(skip_ranges.begin(), skip_ranges.end());
+            {
+                llama_mmap::ranges merged;
+                for (const auto & range : skip_ranges) {
+                    if (!merged.empty() && range.first <= merged.back().second) {
+                        merged.back().second = std::max(merged.back().second, range.second);
+                    } else {
+                        merged.push_back(range);
+                    }
+                }
+                skip_ranges = std::move(merged);
+            }
+
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+                    skip_ranges);
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
@@ -1621,8 +1788,11 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         }
     }
 
-    // compute the total size of all tensors for progress reporting
+    // compute the total size of all loaded tensors for progress reporting; on-disk experts are not loaded
     for (const auto & it : weights_map) {
+        if (is_indexed_expert(it.first)) {
+            continue;
+        }
         size_data += ggml_nbytes(it.second.tensor);
     }
 }
@@ -1742,7 +1912,14 @@ bool llama_model_loader::load_all_data(
         }
         return true;
     }
-    GGML_ASSERT(size_data != 0 && "call init_mappings() first");
+    if (size_data == 0) {
+        // nothing to read, all weights are kept on disk
+        finalize_load();
+        if (progress_callback) {
+            return progress_callback(1.0f, progress_callback_user_data);
+        }
+        return true;
+    }
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
@@ -1868,6 +2045,11 @@ bool llama_model_loader::load_all_data(
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
+            continue;
+        }
+
+        if (is_indexed_expert(ggml_get_name(cur))) {
+            // the expert bytes stay on disk; their tensors have a zero-size buffer
             continue;
         }
 
@@ -2041,17 +2223,7 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
-        if (use_mmap) {
-            for (uint32_t idx = 0; idx < mappings.size(); idx++) {
-                const auto & mmap_used = mmaps_used.at(idx);
-                auto & mapping = mappings.at(idx);
-                mapping->unmap_fragment(0, mmap_used.first);
-                if (mmap_used.second != 0) {
-                    mapping->unmap_fragment(mmap_used.second, mapping->size());
-                }
-            }
-        }
+        finalize_load();
         if (progress_callback) {
             // Even though the model is done loading, we still honor
             // cancellation since we need to free allocations.
@@ -2060,6 +2232,50 @@ bool llama_model_loader::load_all_data(
     }
 
     return true;
+}
+
+void llama_model_loader::finalize_load() {
+    if (load_finalized) {
+        return;
+    }
+    load_finalized = true;
+
+    if (!use_mmap) {
+        return;
+    }
+
+    // unmap offloaded tensors and metadata
+    for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+        const auto & mmap_used = mmaps_used.at(idx);
+        auto & mapping = mappings.at(idx);
+        mapping->unmap_fragment(0, mmap_used.first);
+        if (mmap_used.second != 0) {
+            mapping->unmap_fragment(mmap_used.second, mapping->size());
+        }
+    }
+
+    // experts can sit between resident tensors, where the head/tail trim above leaves them mapped
+    for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+        const auto & mmap_used = mmaps_used.at(idx);
+        for (const auto & range : expert_index.ranges_for(idx)) {
+            // clamp to the kept region, the head/tail trim may already have removed the rest
+            const size_t first = std::max(range.first,  mmap_used.first);
+            const size_t last  = std::min(range.second, mmap_used.second != 0 ? mmap_used.second : mappings.at(idx)->size());
+            if (last > first) {
+                mappings.at(idx)->unmap_fragment(first, last);
+            }
+#if defined(__linux__)
+            // drop the page-cache pages of the expert ranges too
+            if (range.second > range.first) {
+                const int fd = files.at(idx)->file_id();
+                if (posix_fadvise(fd, (off_t) range.first, (off_t) (range.second - range.first), POSIX_FADV_DONTNEED) != 0) {
+                    LLAMA_LOG_WARN("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed for shard %u: %s\n",
+                            __func__, idx, strerror(errno));
+                }
+            }
+#endif
+        }
+    }
 }
 
 std::string llama_model_loader::ftype_name() const {

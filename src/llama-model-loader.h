@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-moe-expert-index.h"
 
 #include "ggml-cpp.h"
 
@@ -82,6 +83,18 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
+    bool moe_experts_ondisk = false;
+
+    // expert tensors kept on disk, recorded while the tensors are created
+    struct expert_tensor_spec {
+        int32_t layer;
+        int32_t kind;
+        int64_t n_expert;
+        int64_t nbytes_per_expert;
+    };
+    std::map<std::string, expert_tensor_spec> expert_tensors;
+    llama_moe_expert_index expert_index;
+    bool load_finalized = false;
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
@@ -146,16 +159,20 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
+    // lazy tensors and on-disk experts need dedicated contexts
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool no_data;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
+            }
+            if (lhs.no_data != rhs.no_data) {
+                return lhs.no_data < rhs.no_data;
             }
             return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
         }
@@ -242,7 +259,17 @@ struct llama_model_loader {
 
     void done_getting_tensors(bool partial = false) const;
 
+    // build the expert index from weights_map after all tensors have been created
+    void build_expert_index();
+
+    bool is_indexed_expert(const std::string & name) const {
+        return moe_experts_ondisk && expert_tensors.count(name) > 0;
+    }
+
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+
+    // final mmap cleanup, run once when all tensors have been processed
+    void finalize_load();
 
     // byte range within a mapped file
     struct mapping_range {

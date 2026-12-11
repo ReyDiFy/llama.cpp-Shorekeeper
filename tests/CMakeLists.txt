@@ -401,6 +401,30 @@ add_test(
 )
 set_property(TEST test-moe-ssd-reader PROPERTY LABELS "main behavior")
 
+# Phase 06: MoE expert index (unit + facts cross-check, metadata only)
+add_executable(test-moe-expert-index
+    test-moe-expert-index.cpp
+    ${PROJECT_SOURCE_DIR}/src/llama-moe-expert-index.cpp
+    ${PROJECT_SOURCE_DIR}/src/llama-moe-ssd-reader.cpp
+)
+target_compile_features(test-moe-expert-index PRIVATE cxx_std_17)
+target_link_libraries(test-moe-expert-index PRIVATE ggml vendor::nlohmann Threads::Threads)
+target_include_directories(test-moe-expert-index PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include
+)
+if (LLAMA_TESTS_INSTALL)
+    install(TARGETS test-moe-expert-index RUNTIME)
+endif()
+
+add_test(
+    NAME test-moe-expert-index-unit
+    WORKING_DIRECTORY .
+    COMMAND $<TARGET_FILE:test-moe-expert-index> --case=unit
+)
+set_property(TEST test-moe-expert-index-unit PROPERTY LABELS "main behavior")
+
 # Main test: --case=all runs normal, seq, batch, over; exit code decides
 llama_test(test-moe-ssd-sync NAME test-moe-ssd-sync-normal LABEL "main behavior"
     ARGS --case=all

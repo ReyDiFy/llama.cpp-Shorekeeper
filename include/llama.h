@@ -365,6 +365,17 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool moe_experts_ondisk; // keep expert tensors on disk, expose an expert index (decode not implemented yet)
+    };
+
+    // one expert slice of a MoE weight tensor, kept on disk by moe_experts_ondisk
+    struct llama_moe_expert_entry {
+        uint16_t shard;  // index into the model shard list
+        uint64_t offs;   // absolute byte offset in the shard
+        uint32_t nbytes; // bytes of one expert
+        int32_t  layer;  // model layer
+        int32_t  kind;   // 0 = gate, 1 = up, 2 = down, 3 = gate_up
+        int32_t  expert; // expert index
     };
 
     struct llama_sampler_seq_config {
@@ -667,6 +678,12 @@ extern "C" {
 
     // Returns the total number of parameters in the model
     LLAMA_API uint64_t llama_model_n_params(const struct llama_model * model);
+
+    // MoE expert index built by moe_experts_ondisk. The count is 0 when the flag is off or the model has no experts.
+    LLAMA_API uint32_t llama_model_moe_expert_count(const struct llama_model * model);
+    LLAMA_API bool llama_model_moe_expert_get(const struct llama_model * model, uint32_t index, struct llama_moe_expert_entry * entry);
+    LLAMA_API const char * llama_model_moe_expert_shard(const struct llama_model * model, uint16_t shard);
+    LLAMA_API uint16_t llama_model_moe_expert_shard_count(const struct llama_model * model);
 
     // Returns true if the model contains an encoder that requires llama_encode() call
     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);
