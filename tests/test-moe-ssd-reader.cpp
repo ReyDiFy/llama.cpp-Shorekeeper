@@ -8,7 +8,7 @@
 //
 // Usage:
 //   test-moe-ssd-reader [--facts=PATH] [--case=CASE] [--mutate=MODE] [--size=MB]
-// Cases: exact | synthetic | concurrency | errors | fallback | cache | throughput | mutations | all
+// Cases: exact | synthetic | concurrency | errors | fallback | cache | throughput | throughput-sweep | mutations | all
 // Mutations: ignore-skew | no-pread-loop | fail-staging-alloc | none
 
 #define LLAMA_MOE_SSD_TESTING
@@ -49,6 +49,8 @@ enum Case {
     CASE_CACHE = 32,
     CASE_THROUGHPUT = 64,
     CASE_MUTATIONS = 128,
+    // Not part of CASE_ALL: it requires a Release build and a longer cold run
+    CASE_THROUGHPUT_SWEEP = 256,
     CASE_ALL = 255
 };
 
@@ -76,7 +78,7 @@ static size_t g_test_size_mb = 64;
 static void print_usage(const char * prog) {
     std::fprintf(stderr,
         "Usage: %s [--facts=PATH] [--case=CASE] [--mutate=MODE] [--size=MB]\n"
-        "  CASE: exact, synthetic, concurrency, errors, fallback, cache, throughput, mutations, all\n"
+        "  CASE: exact, synthetic, concurrency, errors, fallback, cache, throughput, throughput-sweep, mutations, all\n"
         "  MODE: none, ignore-skew, no-pread-loop, fail-staging-alloc\n"
         "  SIZE: test file size in MiB (default 64)\n", prog);
 }
@@ -95,6 +97,7 @@ static bool parse_args(int argc, char ** argv) {
             else if (v == "fallback") g_case_mask = CASE_FALLBACK;
             else if (v == "cache") g_case_mask = CASE_CACHE;
             else if (v == "throughput") g_case_mask = CASE_THROUGHPUT;
+            else if (v == "throughput-sweep") g_case_mask = CASE_THROUGHPUT_SWEEP;
             else if (v == "mutations") g_case_mask = CASE_MUTATIONS;
             else if (v == "all") g_case_mask = CASE_ALL;
             else { std::fprintf(stderr, "Unknown case: %s\n", v.c_str()); return false; }
@@ -596,6 +599,12 @@ static bool test_fallback() {
         auto * r = llama_moe_ssd::open(test_file, cfg);
         CHECK("open_einval_fallback", r != nullptr);
         if (r) {
+            auto stats = llama_moe_ssd::get_stats(r);
+            std::printf("  fallback stats: fallbacks=%llu bytes_direct=%llu bytes_buffered=%llu\n",
+                        (unsigned long long)stats.fallbacks,
+                        (unsigned long long)stats.bytes_direct,
+                        (unsigned long long)stats.bytes_buffered);
+            CHECK("fallbacks_counted", stats.fallbacks == 1);
             CHECK("not_direct2", !llama_moe_ssd::is_direct(r));
             llama_moe_ssd::close(r);
         } else {
@@ -813,6 +822,152 @@ static bool test_mutations() {
     return failed == 0;
 }
 
+// fio ceiling from facts/baseline.json next to the facts file (max bw_mib_s)
+static bool load_fio_ceiling(double & ceiling_mib_s, std::string & source, std::string & key) {
+    std::string path = "/home/kuchibachisa/moe-ssd-bench/facts/baseline.json";
+    if (!g_facts_path.empty()) {
+        size_t pos = g_facts_path.find_last_of('/');
+        if (pos != std::string::npos) {
+            path = g_facts_path.substr(0, pos + 1) + "baseline.json";
+        }
+    }
+    std::ifstream f(path);
+    if (!f) return false;
+    json j;
+    try {
+        f >> j;
+    } catch (...) {
+        return false;
+    }
+    auto exp = j.find("experiments");
+    if (exp == j.end()) return false;
+    auto fio = exp->find("E6_fio");
+    if (fio == exp->end()) return false;
+    auto results = fio->find("results");
+    if (results == fio->end() || !results->is_object()) return false;
+
+    double best = 0.0;
+    std::string best_key;
+    for (auto it = results->begin(); it != results->end(); ++it) {
+        double v = it.value().value("bw_mib_s", 0.0);
+        if (v > best) {
+            best = v;
+            best_key = it.key();
+        }
+    }
+    if (best <= 0.0) return false;
+    ceiling_mib_s = best;
+    source = path;
+    key = best_key;
+    return true;
+}
+
+// ---------------------------------------------------------------- Test: throughput sweep
+static bool test_throughput_sweep() {
+    std::printf("=== CASE: throughput-sweep ===\n");
+#ifdef NDEBUG
+    const char * test_file = "/home/kuchibachisa/moe-ssd-bench/tmp/throughput_sweep.bin";
+    size_t size_mb = std::min<size_t>(g_test_size_mb, 256);
+
+    if (!create_synthetic_file(test_file, size_mb)) {
+        std::printf("FAIL: create synthetic file\n");
+        return false;
+    }
+
+    llama_moe_ssd::config cfg;
+    cfg.require_direct = true;
+    cfg.max_inflight_reads = 16;
+    cfg.staging_bytes = 1024 * 1024;
+
+    int checks = 0, failed = 0;
+    auto * r = llama_moe_ssd::open(test_file, cfg);
+    CHECK("open", r != nullptr);
+    if (!r) { unlink(test_file); return false; }
+
+    const size_t total = size_mb * 1024 * 1024;
+
+    double ceiling_mib_s = 0.0;
+    std::string baseline_path, baseline_key;
+    const bool have_ceiling = load_fio_ceiling(ceiling_mib_s, baseline_path, baseline_key);
+    if (have_ceiling) {
+        std::printf("  fio ceiling: %.2f MiB/s (%s in %s)\n",
+                    ceiling_mib_s, baseline_key.c_str(), baseline_path.c_str());
+    } else {
+        std::printf("  fio ceiling: not available\n");
+    }
+
+    for (int n_threads : {1, 2, 4, 8}) {
+        std::vector<double> mib_s_runs;
+
+        for (int run = 0; run < 3; ++run) {
+            evict_cache(test_file);
+            settle();
+
+            std::atomic<int> errors{0};
+            std::atomic<uint64_t> bytes_read{0};
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+
+            std::vector<std::thread> threads;
+            for (int t = 0; t < n_threads; ++t) {
+                threads.emplace_back([&, t]() {
+                    const size_t begin = total * (size_t)t / (size_t)n_threads;
+                    const size_t end = total * (size_t)(t + 1) / (size_t)n_threads;
+                    std::vector<uint8_t> buf(1024 * 1024);
+                    for (size_t off = begin; off < end; ) {
+                        const size_t n = std::min(buf.size(), end - off);
+                        auto st = llama_moe_ssd::read(r, off, n, buf.data());
+                        if (st != llama_moe_ssd::status::ok) {
+                            errors.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                        off += n;
+                        bytes_read.fetch_add(n, std::memory_order_relaxed);
+                    }
+                });
+            }
+            for (auto & th : threads) th.join();
+
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            const double elapsed = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9;
+            const double mib_s = (bytes_read.load() / 1048576.0) / elapsed;
+            mib_s_runs.push_back(mib_s);
+
+            std::printf("  threads=%d run=%d: %.3f GB/s (%.2f MiB/s, %.3f s)\n",
+                        n_threads, run + 1, mib_s * 1048576.0 / 1e9, mib_s, elapsed);
+            CHECK("sweep_read_ok", errors.load() == 0);
+            CHECK("sweep_bytes", bytes_read.load() == total);
+        }
+
+        std::sort(mib_s_runs.begin(), mib_s_runs.end());
+        const double median = mib_s_runs[1];
+        std::printf("  threads=%d: min=%.3f median=%.3f max=%.3f GB/s (queue depth=%d, one synchronous read per thread)\n",
+                    n_threads,
+                    mib_s_runs.front() * 1048576.0 / 1e9,
+                    median * 1048576.0 / 1e9,
+                    mib_s_runs.back() * 1048576.0 / 1e9,
+                    n_threads);
+        if (have_ceiling) {
+            std::printf("  threads=%d: ratio median/ceiling=%.3fx\n",
+                        n_threads, median / ceiling_mib_s);
+        }
+    }
+
+    auto stats = llama_moe_ssd::get_stats(r);
+    std::printf("  stats: bytes_direct=%llu bytes_buffered=%llu pread_calls=%llu\n",
+                (unsigned long long)stats.bytes_direct,
+                (unsigned long long)stats.bytes_buffered,
+                (unsigned long long)stats.pread_calls);
+
+    llama_moe_ssd::close(r);
+    unlink(test_file);
+    return failed == 0;
+#else
+    std::printf("  FAIL: throughput-sweep requires a Release build (NDEBUG not defined)\n");
+    return false;
+#endif
+}
+
 // ---------------------------------------------------------------- Main
 int main(int argc, char ** argv) {
     if (!parse_args(argc, argv)) {
@@ -863,6 +1018,9 @@ int main(int argc, char ** argv) {
     }
     if (g_case_mask & CASE_THROUGHPUT) {
         if (!test_throughput()) all_ok = false;
+    }
+    if (g_case_mask & CASE_THROUGHPUT_SWEEP) {
+        if (!test_throughput_sweep()) all_ok = false;
     }
     if (g_case_mask & CASE_MUTATIONS) {
         bool detected = test_mutations();

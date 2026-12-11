@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Usage: bash verify-moe-ssd-reader.sh <plain-binary> [<asan-binary>] [<tsan-binary>]
+# Usage: bash verify-moe-ssd-reader.sh <plain-binary> [<asan-binary>] [<tsan-binary>] [<release-binary>]
 # Writes verify.log. Exit 0 only if every expectation below holds.
-BIN="${1:?plain binary}"; ASAN="${2:-}"; TSAN="${3:-}"
+# The optional release binary is used only for --case=throughput-sweep.
+BIN="${1:?plain binary}"; ASAN="${2:-}"; TSAN="${3:-}"; SWEEP="${4:-}"
 LOG=verify.log
 : > "$LOG"
 FAILS=0
@@ -90,6 +91,17 @@ if [ -n "$TSAN" ]; then
       echo "FAIL tsan-mut-$m"; FAILS=$((FAILS+1))
     fi
   done
+fi
+
+# Release-only throughput sweep (1/2/4/8 threads, cold, with fio ratio)
+if [ -n "$SWEEP" ]; then
+  out=$(timeout 900 "$SWEEP" --case=throughput-sweep --facts="$FACTS" 2>&1); rc=$?
+  { echo "### throughput-sweep exit=$rc"; echo "$out"; } >> "$LOG"
+  if [ $rc -eq 0 ] && grep -q 'ALL CHECKS PASSED' <<<"$out" && grep -q 'threads=8: min=' <<<"$out"; then
+    echo "ok   throughput-sweep"
+  else
+    echo "FAIL throughput-sweep"; FAILS=$((FAILS+1))
+  fi
 fi
 
 echo "failures=$FAILS (details in $LOG)"

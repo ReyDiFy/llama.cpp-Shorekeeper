@@ -90,6 +90,7 @@ struct reader {
     std::vector<staging_slot> staging;
     std::mutex staging_mutex;
     std::atomic<bool> closed{false};
+    std::atomic<bool> fallback_logged{false};
 
     // Test hook state
 #ifdef LLAMA_MOE_SSD_TESTING
@@ -99,6 +100,13 @@ struct reader {
     std::atomic<uint64_t> bytes_since_eio_inject{0};
 #endif
 };
+
+static void note_fallback(reader * r, const char * reason) {
+    r->stc.fallbacks.fetch_add(1, std::memory_order_relaxed);
+    if (!r->fallback_logged.exchange(true)) {
+        std::fprintf(stderr, "llama_moe_ssd: fallback to buffered I/O: %s\n", reason);
+    }
+}
 
 static size_t get_dio_alignment(int fd) {
 #if defined(__linux__) && defined(__has_include)
@@ -189,6 +197,7 @@ reader * open(const char * path, const config & cfg) {
             }
             r->direct_io = false;
             r->alignment = 1;
+            note_fallback(r, "test hook: forced EINVAL on open");
         }
 #endif
         if (!test_hook_handled) {
@@ -212,6 +221,7 @@ reader * open(const char * path, const config & cfg) {
             }
             r->direct_io = false;
             r->alignment = 1;
+            note_fallback(r, "open(O_DIRECT) rejected");
         } else {
             // Determine alignment
             r->alignment = get_dio_alignment(r->fd);
@@ -238,7 +248,7 @@ reader * open(const char * path, const config & cfg) {
                     }
                     r->direct_io = false;
                     r->alignment = 1;
-                    r->stc.fallbacks.fetch_add(1, std::memory_order_relaxed);
+                    note_fallback(r, "O_DIRECT probe rejected");
                 } else {
                     r->direct_io = true;
                 }
