@@ -1,0 +1,74 @@
+# MoE bank tests (Phase 07 Stage 1)
+
+Three checks for `llama_context_params::moe_bank_slots`:
+
+- `verify_moe_bank.sh`: fault injection. Each injected fault must change the
+  logits, or stop the run with its own error. Needs the test build.
+- `moe_bank_lru_oracle.py`: replays a recorded top-k through the documented
+  per-layer LRU rule and compares the counters with the bank log.
+- `moe_bank_slot_bytes.py`: compares every dumped resident slot with the expert
+  bytes at the tensor offsets in the GGUF file.
+
+## Builds
+
+The default build is enough for the logits reference:
+
+```sh
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release --target llama -j
+```
+
+The fault injection points are compiled out unless the option is on:
+
+```sh
+cmake -S . -B build-banktest -DCMAKE_BUILD_TYPE=Release -DLLAMA_MOE_BANK_TESTING=ON
+cmake --build build-banktest --target llama -j
+```
+
+`verify_moe_bank.sh` also needs two `olmoe_trace` binaries, one linked against
+each build. The harness source is outside this repository; see the note below.
+
+## Run
+
+```sh
+MODEL_GGUF=/path/to/moe.gguf \
+PROMPTS_DIR=/path/to/prompts \
+TRACE_BIN=/path/to/olmoe_trace \
+TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
+bash tests/moe-bank/verify_moe_bank.sh
+```
+
+The script runs the clean bank, then each mutation, in `WORK_DIR` (default
+`$TMPDIR/moe-bank.$$`). It exits 0 only if all eight checks pass.
+
+LRU oracle: run a trace with `olmoe_trace --mode trace`, then:
+
+```sh
+python3 tests/moe-bank/moe_bank_lru_oracle.py bank_trace bank_trace.log <n_expert> <n_layer> <n_slots>
+```
+
+Slot bytes: dump the slots from the test build, then compare:
+
+```sh
+LLAMA_MOE_BANK_TEST_MODE=dump LLAMA_MOE_BANK_DUMP_DIR=/tmp/dump \
+  olmoe_trace_banktest ... --moe-bank-slots 8 --repack off
+python3 tests/moe-bank/moe_bank_slot_bytes.py /path/to/moe.gguf /tmp/dump
+```
+
+The dump is written when the test-build context is destroyed, so the run must
+exit normally.
+
+## Outside this repository
+
+- `olmoe_trace.cpp`, the benchmark and trace harness. It sets
+  `moe_bank_slots`, `moe_experts_ondisk` and `use_extra_bufts`, and writes the
+  logits and trace files the scripts read. Without it the scripts cannot run.
+- A q4_K/q6_K MoE GGUF and a prompt directory. The tests were run on
+  OLMoE-1B-7B-0924 Q4_K_M with 16 layers and 64 experts.
+- `model_facts_olmoe.json` for the Phase 04 byte-exact case.
+- A model with the same tensor naming (`blk.N.ffn_{up,gate,down}_exps.weight`)
+  for the slot byte compare; the dump stores a kind index, and the script maps
+  it back to those four names.
+
+`moe_bank_slot_bytes.py` finds `gguf-py` from the repository root, or from
+`REPO=/path/to/llama.cpp`.

@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-moe-bank.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
@@ -1797,6 +1798,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    moe_bank         (params.moe_bank),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2603,6 +2605,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
+    // the experts of the layers kept in the model files are read into the MoE bank, see llama_moe_bank
+    llama_moe_bank_layer bank_layer;
+    if (moe_bank != nullptr && cache.slots == nullptr) {
+        if (!loras->empty()) {
+            throw std::runtime_error("the MoE bank does not support LoRA adapters");
+        }
+        if (weight_before_ffn || hdmd != nullptr) {
+            throw std::runtime_error("the MoE bank does not support weights transformed before the FFN");
+        }
+        bank_layer = moe_bank->build_layer(ctx0, il, n_tokens, up_exps, gate_exps, down_exps, gate_up_exps, selected_experts);
+        if (bank_layer.active) {
+            up_exps      = bank_layer.up;
+            gate_exps    = bank_layer.gate;
+            down_exps    = bank_layer.down;
+            gate_up_exps = bank_layer.gate_up;
+        }
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2763,12 +2783,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
+    ggml_tensor * experts = cache.slots != nullptr ?
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+                }, &build_experts) :
+        bank_layer.active ?
+            build_experts(cur, selected_experts, bank_layer.slots, false) :
+            build_experts(cur, selected_experts, nullptr, true);
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);

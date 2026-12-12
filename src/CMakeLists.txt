@@ -29,6 +29,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-dsv4.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
+    llama-moe-bank.cpp
     llama-moe-expert-index.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
@@ -78,4 +79,8 @@ if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
     target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
+endif()
+
+if (LLAMA_MOE_BANK_TESTING)
+    target_compile_definitions(llama PRIVATE LLAMA_MOE_BANK_TESTING)
 endif()

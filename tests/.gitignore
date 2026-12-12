@@ -3,6 +3,7 @@
 !snapshots/
 !fusion/
 !llama-context/
+!moe-bank/
 *.o
 ggml-common.h
 **/*.swp

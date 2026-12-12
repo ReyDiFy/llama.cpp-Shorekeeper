@@ -1,0 +1,71 @@
+#pragma once
+
+#include "ggml-backend.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+struct llama_model;
+struct ggml_context;
+struct ggml_tensor;
+
+// the expert weights of one MoE layer, as the graph reads them from the bank
+struct llama_moe_bank_layer {
+    bool active = false;
+    ggml_tensor * up      = nullptr;
+    ggml_tensor * gate    = nullptr;
+    ggml_tensor * down    = nullptr;
+    ggml_tensor * gate_up = nullptr;
+    // I32 [n_expert_used, n_tokens], the bank or scratch slots of the selected experts
+    ggml_tensor * slots   = nullptr;
+};
+
+// host bank of the experts of the MoE layers that are kept in the model files (moe_experts_ondisk)
+// the fill runs in the scheduler eval callback, after the top-k tensor of a layer and before its expert matmuls:
+// the selected experts are read from the files with the direct reader into the bank slots, then the graph
+// reads them through the slot map of the layer. the bank holds n_slots experts per layer, a batch pass
+// reads every selected expert into a shared scratch set instead of the bank
+class llama_moe_bank {
+public:
+    // n_slots is the number of experts the bank holds per layer, clamped to the expert count of the model
+    llama_moe_bank(const llama_model & model, int32_t n_slots);
+    ~llama_moe_bank();
+
+    // called from build_moe_ffn: the tensors of the layer, or active = false if the bank does not cover it
+    // registers selected_experts as the fill point of the layer for the current graph
+    llama_moe_bank_layer build_layer(
+            ggml_context * ctx0,
+            int32_t il,
+            int64_t n_tokens,
+            ggml_tensor * up_exps,
+            ggml_tensor * gate_exps,
+            ggml_tensor * down_exps,
+            ggml_tensor * gate_up_exps,
+            ggml_tensor * selected_experts);
+
+    // a new graph is being built, drop the fill points of the previous one
+    void begin_graph();
+
+    bool is_target(const ggml_tensor * t) const;
+
+    // the scheduler asks first, the user callback only gets the post call if it asked for the tensor
+    void set_user_cb(const ggml_tensor * t, bool wants);
+    bool user_cb(const ggml_tensor * t) const;
+
+    // fill the slots of the layer of t, called after the top-k tensor was computed
+    // returns false on any read error; the error stays set until the bank is destroyed
+    bool fill(const ggml_tensor * t);
+
+    bool has_error() const;
+    const char * get_error() const;
+
+    size_t bank_bytes()    const;
+    size_t scratch_bytes() const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
+
+using llama_moe_bank_ptr = std::unique_ptr<llama_moe_bank>;

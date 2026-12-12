@@ -355,6 +355,13 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_bank_slots      = params.moe_bank_slots;
+    if (cparams.moe_bank_slots < 0) {
+        throw std::runtime_error("moe_bank_slots must not be negative");
+    }
+    if (cparams.moe_bank_slots > 0 && !model.moe_experts_ondisk()) {
+        throw std::runtime_error("moe_bank_slots needs moe_experts_ondisk, which keeps the expert weights in the model files");
+    }
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -594,7 +601,14 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
+            if (cparams.moe_bank_slots > 0) {
+                throw std::runtime_error("moe_bank_slots and moe_cache_size cannot be used together");
+            }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        }
+
+        if (cparams.moe_bank_slots > 0) {
+            moe_bank = std::make_unique<llama_moe_bank>(model, cparams.moe_bank_slots);
         }
 
         sched_reserve();
@@ -1842,9 +1856,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        ggml_backend_sched_set_eval_callback(sched.get(),
+                moe_bank ? &llama_context::bank_eval_cb : cparams.cb_eval,
+                moe_bank ? (void *) this                : cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
+
+        if (moe_bank) {
+            moe_bank->begin_graph();
+        }
 
         gf = model.build_graph(gparams);
 
@@ -3119,6 +3139,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_bank    =*/ moe_bank.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3177,6 +3198,12 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    // a failed bank fill breaks out of the split loop, turn it into a graph failure
+    if (moe_bank && moe_bank->has_error()) {
+        LLAMA_LOG_ERROR("%s: MoE bank failed: %s\n", __func__, moe_bank->get_error());
+        status = GGML_STATUS_FAILED;
     }
 
     // stop polling while the other backends wrap up
@@ -3279,6 +3306,35 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         lctx->moe_cache->flush_uploads(backend);
     }
 
+    return true;
+}
+
+bool llama_context::bank_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
+    const auto cb    = lctx->cparams.cb_eval;
+    void *     cb_ud = lctx->cparams.cb_eval_user_data;
+
+    if (ask) {
+        const bool bank_wants = lctx->moe_bank && lctx->moe_bank->is_target(t);
+        const bool user_wants = cb != nullptr && cb(t, true, cb_ud);
+        if (bank_wants) {
+            lctx->moe_bank->set_user_cb(t, user_wants);
+        }
+        return bank_wants || user_wants;
+    }
+
+    if (lctx->moe_bank && lctx->moe_bank->is_target(t)) {
+        const bool ok = lctx->moe_bank->fill(t);
+        if (lctx->moe_bank->user_cb(t) && cb != nullptr) {
+            cb(t, false, cb_ud);
+        }
+        return ok;
+    }
+
+    if (cb != nullptr) {
+        return cb(t, false, cb_ud);
+    }
     return true;
 }
 
@@ -4198,6 +4254,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    if (moe_bank) {
+        ret[ggml_backend_cpu_buffer_type()].context += moe_bank->bank_bytes() + moe_bank->scratch_bytes();
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -4485,6 +4544,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_bank_slots              =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
