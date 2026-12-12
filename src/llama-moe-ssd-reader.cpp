@@ -451,18 +451,27 @@ static status do_pread_loop(reader * r, uint64_t offset, size_t size, void * dst
             done += copy_n;
             r->stc.bytes_direct.fetch_add(copy_n, std::memory_order_relaxed);
 
-            // Check for short read (less than aligned request)
+            // A read that rounds up past EOF is short but still correct when it
+            // returned every requested byte. Only fail if bytes are missing.
             if ((size_t)n < to_read) {
                 r->stc.short_reads.fetch_add(1, std::memory_order_relaxed);
-                // Round up to next aligned boundary for next iteration
-                size_t next_aligned = (done + r->alignment - 1) & ~(r->alignment - 1);
-                if (next_aligned <= done) {
-                    r->stc.io_errors.fetch_add(1, std::memory_order_relaxed);
-                    set_error("short read did not advance");
-                    return status::io_error;
+                bool need_more = done < size;
+#ifdef LLAMA_MOE_SSD_TESTING
+                if (r->cfg.mutation_eof_no_fix) {
+                    need_more = true;
                 }
-                // Note: we already advanced 'done' by copy_n, which may be less than n-skew
-                // The loop continues from the new 'done' position
+#endif
+                if (need_more) {
+                    // Round up to next aligned boundary for next iteration
+                    size_t next_aligned = (done + r->alignment - 1) & ~(r->alignment - 1);
+                    if (next_aligned <= done) {
+                        r->stc.io_errors.fetch_add(1, std::memory_order_relaxed);
+                        set_error("short read did not advance");
+                        return status::io_error;
+                    }
+                    // Note: we already advanced 'done' by copy_n, which may be less than n-skew
+                    // The loop continues from the new 'done' position
+                }
             }
         } else {
             done += (size_t)n;

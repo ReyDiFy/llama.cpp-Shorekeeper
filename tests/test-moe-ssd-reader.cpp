@@ -9,7 +9,7 @@
 // Usage:
 //   test-moe-ssd-reader [--facts=PATH] [--case=CASE] [--mutate=MODE] [--size=MB]
 // Cases: exact | synthetic | concurrency | errors | fallback | cache | throughput | throughput-sweep | mutations | all
-// Mutations: ignore-skew | no-pread-loop | fail-staging-alloc | none
+// Mutations: ignore-skew | no-pread-loop | fail-staging-alloc | eof-no-fix | none
 
 #define LLAMA_MOE_SSD_TESTING
 #include "../src/llama-moe-ssd-reader.h"
@@ -58,7 +58,8 @@ enum Mutation {
     MUT_NONE = 0,
     MUT_IGNORE_SKEW = 1,
     MUT_NO_PREAD_LOOP = 2,
-    MUT_FAIL_STAGING_ALLOC = 4
+    MUT_FAIL_STAGING_ALLOC = 4,
+    MUT_EOF_NO_FIX = 8
 };
 
 static const char * mutation_name(int m) {
@@ -66,6 +67,7 @@ static const char * mutation_name(int m) {
         case MUT_IGNORE_SKEW: return "ignore-skew";
         case MUT_NO_PREAD_LOOP: return "no-pread-loop";
         case MUT_FAIL_STAGING_ALLOC: return "fail-staging-alloc";
+        case MUT_EOF_NO_FIX: return "eof-no-fix";
         default: return "none";
     }
 }
@@ -79,7 +81,7 @@ static void print_usage(const char * prog) {
     std::fprintf(stderr,
         "Usage: %s [--facts=PATH] [--case=CASE] [--mutate=MODE] [--size=MB]\n"
         "  CASE: exact, synthetic, concurrency, errors, fallback, cache, throughput, throughput-sweep, mutations, all\n"
-        "  MODE: none, ignore-skew, no-pread-loop, fail-staging-alloc\n"
+        "  MODE: none, ignore-skew, no-pread-loop, fail-staging-alloc, eof-no-fix\n"
         "  SIZE: test file size in MiB (default 64)\n", prog);
 }
 
@@ -107,6 +109,7 @@ static bool parse_args(int argc, char ** argv) {
             else if (v == "ignore-skew") g_mutation = MUT_IGNORE_SKEW;
             else if (v == "no-pread-loop") g_mutation = MUT_NO_PREAD_LOOP;
             else if (v == "fail-staging-alloc") g_mutation = MUT_FAIL_STAGING_ALLOC;
+            else if (v == "eof-no-fix") g_mutation = MUT_EOF_NO_FIX;
             else { std::fprintf(stderr, "Unknown mutation: %s\n", v.c_str()); return false; }
         } else if (arg.rfind("--size=", 0) == 0) {
             g_test_size_mb = std::stoull(arg.substr(7));
@@ -536,6 +539,65 @@ static bool test_errors() {
         }
     }
 
+    // Test 5: a direct read rounded up past EOF still returns all requested bytes
+    {
+        const char * eof_file = "/home/kuchibachisa/moe-ssd-bench/tmp/eof_round_test.bin";
+        if (!create_synthetic_file(eof_file, 1) || truncate(eof_file, 10000) != 0) {
+            std::printf("FAIL: create eof_round_test.bin\n");
+            failed++;
+        } else {
+            llama_moe_ssd::config cfg;
+            cfg.require_direct = true;
+
+            auto * r = llama_moe_ssd::open(eof_file, cfg);
+            CHECK("open_eof_round", r != nullptr);
+            if (r) {
+                std::vector<uint8_t> buf(4096);
+                // offset 5000 + size 4096 ends at 9096; the aligned read ends at 12288
+                auto st = llama_moe_ssd::read(r, 5000, 4096, buf.data());
+                CHECK("eof_round_status", st == llama_moe_ssd::status::ok);
+                bool data_ok = true;
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    uint64_t idx = 5000 + i;
+                    uint8_t expected = (uint8_t)(idx ^ (idx >> 8) ^ (idx >> 16) ^ (idx >> 24));
+                    if (buf[i] != expected) { data_ok = false; break; }
+                }
+                CHECK("eof_round_data", data_ok);
+                auto stats = llama_moe_ssd::get_stats(r);
+                CHECK("eof_round_no_io_error", stats.io_errors == 0);
+                llama_moe_ssd::close(r);
+            }
+            unlink(eof_file);
+        }
+    }
+
+    // Test 6: a read that ends before all requested bytes is still an error
+    {
+        const char * short_file = "/home/kuchibachisa/moe-ssd-bench/tmp/short_eof_test.bin";
+        if (!create_synthetic_file(short_file, 1) || truncate(short_file, 4096) != 0) {
+            std::printf("FAIL: create short_eof_test.bin\n");
+            failed++;
+        } else {
+            llama_moe_ssd::config cfg;
+            cfg.require_direct = true;
+
+            auto * r = llama_moe_ssd::open(short_file, cfg);
+            CHECK("open_eof_short", r != nullptr);
+            if (r) {
+                std::vector<uint8_t> buf(8192);
+                auto st = llama_moe_ssd::read(r, 0, 8192, buf.data());
+                CHECK("eof_short_status", st == llama_moe_ssd::status::io_error);
+                const char * err = llama_moe_ssd::get_last_error();
+                CHECK("eof_short_message", err && std::strstr(err, "short read did not advance") != nullptr);
+                if (err) {
+                    std::printf("  short read error: %s\n", err);
+                }
+                llama_moe_ssd::close(r);
+            }
+            unlink(short_file);
+        }
+    }
+
     unlink(test_file);
     return failed == 0;
 }
@@ -756,6 +818,11 @@ static bool test_mutations() {
         std::printf("FAIL: create synthetic file\n");
         return false;
     }
+    if (g_mutation == MUT_EOF_NO_FIX && truncate(test_file, 10000) != 0) {
+        std::printf("FAIL: truncate mutation file\n");
+        unlink(test_file);
+        return false;
+    }
 
     llama_moe_ssd::config cfg;
     cfg.require_direct = true;
@@ -775,6 +842,10 @@ static bool test_mutations() {
             cfg.mutation_fail_staging_alloc = true;
             std::printf("  mutation: fail-staging-alloc\n");
             break;
+        case MUT_EOF_NO_FIX:
+            cfg.mutation_eof_no_fix = true;
+            std::printf("  mutation: eof-no-fix\n");
+            break;
         default:
             break;
     }
@@ -786,16 +857,28 @@ static bool test_mutations() {
         return true; // Mutation detected at open
     }
 
-    // Use 2 MiB read to require multiple pread calls (staging buffer is 1 MiB)
-    std::vector<uint8_t> buf(2 * 1024 * 1024);
+    // Use 2 MiB read to require multiple pread calls (staging buffer is 1 MiB).
+    // The EOF mutation reads a small tail range that rounds past EOF.
+    const size_t test_size = g_mutation == MUT_EOF_NO_FIX ? 4096 : 2 * 1024 * 1024;
+    std::vector<uint8_t> buf(test_size);
     // Use offset 5000 which is not 4096-aligned (skew = 5000 % 4096 = 904)
     const uint64_t test_offset = 5000;
-    auto st = llama_moe_ssd::read(r, test_offset, 2 * 1024 * 1024, buf.data()); // Offset with skew
+    auto st = llama_moe_ssd::read(r, test_offset, test_size, buf.data()); // Offset with skew
 
     bool detected = false;
     if (st != llama_moe_ssd::status::ok) {
-        detected = true;
-        std::printf("  read failed with status %d (mutation detected)\n", (int)st);
+        if (g_mutation == MUT_EOF_NO_FIX) {
+            const char * err = llama_moe_ssd::get_last_error();
+            if (err && std::strstr(err, "short read did not advance") != nullptr) {
+                detected = true;
+                std::printf("  read failed with '%s' (mutation detected)\n", err);
+            } else {
+                std::printf("  unexpected error: %s\n", err ? err : "(none)");
+            }
+        } else {
+            detected = true;
+            std::printf("  read failed with status %d (mutation detected)\n", (int)st);
+        }
     } else {
         // Verify data correctness
         bool ok = true;

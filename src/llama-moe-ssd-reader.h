@@ -49,6 +49,8 @@ struct config {
     bool mutation_no_pread_loop = false;
     // Mutation (c): fail staging allocation at open
     bool mutation_fail_staging_alloc = false;
+    // Mutation (d): keep the old error on a read rounded past EOF
+    bool mutation_eof_no_fix = false;
 #endif
 };
 
