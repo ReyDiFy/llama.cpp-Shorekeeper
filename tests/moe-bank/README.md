@@ -1,9 +1,11 @@
 # MoE bank tests (Phase 07 Stage 1)
 
-Three checks for `llama_context_params::moe_bank_slots`:
+Four checks for `llama_context_params::moe_bank_slots`:
 
 - `verify_moe_bank.sh`: fault injection. Each injected fault must change the
   logits, or stop the run with its own error. Needs the test build.
+- `verify_moe_bank_layouts.sh`: builds a merged gate_up fixture and a gate-less
+  fixture, then checks flag-on logits against flag-off logits byte for byte.
 - `moe_bank_lru_oracle.py`: replays a recorded top-k through the documented
   per-layer LRU rule and compares the counters with the bank log.
 - `moe_bank_slot_bytes.py`: compares every dumped resident slot with the expert
@@ -40,6 +42,23 @@ bash tests/moe-bank/verify_moe_bank.sh
 
 The script runs the clean bank, then each mutation, in `WORK_DIR` (default
 `$TMPDIR/moe-bank.$$`). It exits 0 only if all eight checks pass.
+
+Layout check:
+
+```sh
+WORK_DIR=/path/on/odirect/fs \
+TRACE_BIN=/path/to/olmoe_trace \
+TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
+QUANTIZE_BIN=build-release/bin/llama-quantize \
+bash tests/moe-bank/verify_moe_bank_layouts.sh
+```
+
+The script writes two small GGUFs with 4 layers, 8 experts and top-2, then
+runs them with 1 and 2 threads, S = 2 and 8, and with and without the bank.
+`WORK_DIR` must support O_DIRECT; `/tmp` is often tmpfs and fails at bank open.
+The harness needs `--any-dims` for these files, since it otherwise accepts only
+the OLMoE dimensions. The fixture has no trailing bytes, so the read of the last
+expert rounds up past EOF and must still succeed.
 
 LRU oracle: run a trace with `olmoe_trace --mode trace`, then:
 

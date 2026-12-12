@@ -30,6 +30,7 @@ enum {
     TEST_CORRUPT_BYTE     = 1 << 4,
     TEST_EIO              = 1 << 5,
     TEST_SHRINK_SCRATCH   = 1 << 6,
+    TEST_GATE_UP_HALF     = 1 << 7,
     TEST_DUMP             = 1 << 8,
 };
 
@@ -50,6 +51,7 @@ static int test_parse_mode(const char * s) {
         else if (name == "corrupt-byte")     { res |= TEST_CORRUPT_BYTE; }
         else if (name == "eio")              { res |= TEST_EIO; }
         else if (name == "shrink-scratch")   { res |= TEST_SHRINK_SCRATCH; }
+        else if (name == "gate-up-half")     { res |= TEST_GATE_UP_HALF; }
         else if (name == "dump")             { res |= TEST_DUMP; }
         else if (!name.empty()) {
             LLAMA_LOG_ERROR("%s: unknown bank test mode '%s'\n", __func__, name.c_str());
@@ -69,18 +71,31 @@ static bool test_corrupted = false;
 
 namespace {
 
+// the expert layouts the bank accepts: up+down, gate+up+down, gate_up+down
+// design adapted from ggml-org/llama.cpp PR #25294 (Junchao Lyu, MIT)
+enum expert_layout {
+    LAYOUT_NONE = 0,
+    LAYOUT_SPLIT,
+    LAYOUT_MERGED,
+    LAYOUT_GATELESS,
+    LAYOUT_INVALID,
+};
+
 // one bank or scratch tensor per (kind, type, shape), the layers share the scratch
+// nb2 keeps a merged gate_up scratch apart from a split up one when the shapes coincide
 struct scratch_key {
     int32_t kind;
     int32_t type;
     int64_t ne0;
     int64_t ne1;
+    int64_t nb2;
 
     bool operator<(const scratch_key & o) const {
         if (kind != o.kind) { return kind < o.kind; }
         if (type != o.type) { return type < o.type; }
         if (ne0  != o.ne0)  { return ne0  < o.ne0; }
-        return ne1 < o.ne1;
+        if (ne1  != o.ne1)  { return ne1  < o.ne1; }
+        return nb2 < o.nb2;
     }
 };
 
@@ -133,6 +148,27 @@ struct llama_moe_bank::impl {
 
         bool active() const { return slot_map != nullptr; }
     };
+
+    static expert_layout get_layout(const layer & l) {
+        const bool has_up      = l.src_up      != nullptr;
+        const bool has_gate    = l.src_gate    != nullptr;
+        const bool has_down    = l.src_down    != nullptr;
+        const bool has_gate_up = l.src_gate_up != nullptr;
+
+        if (!has_up && !has_gate && !has_down && !has_gate_up) {
+            return LAYOUT_NONE;
+        }
+        if (has_down && has_gate_up && !has_up && !has_gate) {
+            return LAYOUT_MERGED;
+        }
+        if (has_down && has_up && has_gate && !has_gate_up) {
+            return LAYOUT_SPLIT;
+        }
+        if (has_down && has_up && !has_gate && !has_gate_up) {
+            return LAYOUT_GATELESS;
+        }
+        return LAYOUT_INVALID;
+    }
 
     struct target {
         int32_t il;
@@ -334,12 +370,12 @@ struct llama_moe_bank::impl {
             l.src_down    = ml.ffn_down_exps;
             l.src_gate_up = ml.ffn_gate_up_exps;
 
-            if (l.src_down == nullptr && l.src_up == nullptr && l.src_gate == nullptr && l.src_gate_up == nullptr) {
+            const expert_layout layout = get_layout(l);
+            if (layout == LAYOUT_NONE) {
                 continue; // not a MoE layer
             }
-            if (l.src_down == nullptr || l.src_up == nullptr ||
-                (l.src_gate == nullptr && l.src_gate_up == nullptr)) {
-                throw std::runtime_error(format("the MoE bank needs gate or gate_up, up and down experts in layer %d", il));
+            if (layout == LAYOUT_INVALID) {
+                throw std::runtime_error(format("the MoE bank supports up+down, gate+up+down or gate_up+down experts, layer %d has another layout", il));
             }
 
             int n_ondisk = 0;
@@ -389,7 +425,7 @@ struct llama_moe_bank::impl {
         if (src == nullptr) {
             return nullptr;
         }
-        const scratch_key key = { kind, (int32_t) src->type, src->ne[0], src->ne[1] };
+        const scratch_key key = { kind, (int32_t) src->type, src->ne[0], src->ne[1], (int64_t) src->nb[2] };
         auto it = scratch.find(key);
         if (it != scratch.end()) {
             return it->second;
@@ -405,11 +441,20 @@ struct llama_moe_bank::impl {
 
         for (int32_t il = 0; il < n_layer; ++il) {
             layer & l = layers[il];
-            if (l.src_down == nullptr || l.src_up == nullptr ||
-                (l.src_gate == nullptr && l.src_gate_up == nullptr) ||
-                l.src_down->data != nullptr || l.src_up->data != nullptr ||
-                (l.src_gate != nullptr && l.src_gate->data != nullptr) ||
-                (l.src_gate_up != nullptr && l.src_gate_up->data != nullptr)) {
+            const expert_layout layout = get_layout(l);
+            if (layout == LAYOUT_NONE) {
+                continue;
+            }
+
+            // resident experts are not duplicated, choose_layers skipped them
+            bool any_resident = false;
+            for (const ggml_tensor * t : { l.src_up, l.src_gate, l.src_down, l.src_gate_up }) {
+                if (t != nullptr && t->data != nullptr) {
+                    any_resident = true;
+                    break;
+                }
+            }
+            if (any_resident) {
                 continue;
             }
 
@@ -422,7 +467,7 @@ struct llama_moe_bank::impl {
                 return bank;
             };
 
-            l.up      = make_bank(l.src_up,   "up");
+            l.up      = l.src_up      ? make_bank(l.src_up,      "up")      : nullptr;
             l.gate    = l.src_gate    ? make_bank(l.src_gate,    "gate")    : nullptr;
             l.down    = make_bank(l.src_down, "down");
             l.gate_up = l.src_gate_up ? make_bank(l.src_gate_up, "gate_up") : nullptr;
@@ -692,7 +737,18 @@ struct llama_moe_bank::impl {
                     error = format("layer %d expert %d has no index entry", il, e);
                     return false;
                 }
-                tasks.push_back({ entry->shard, entry->offs, entry->nbytes,
+                size_t nbytes = (size_t) entry->nbytes;
+#ifdef LLAMA_MOE_BANK_TESTING
+                if ((test_mode & TEST_GATE_UP_HALF) && dsts[k] == l.gate_up) {
+                    nbytes /= 2;
+                }
+#endif
+                if (nbytes != (size_t) dsts[k]->nb[2]) {
+                    error = format("layer %d expert %d: %s slot read is %zu of %zu bytes",
+                            il, e, dsts[k]->name, nbytes, (size_t) dsts[k]->nb[2]);
+                    return false;
+                }
+                tasks.push_back({ entry->shard, entry->offs, nbytes,
                         (char *) dsts[k]->data + (size_t) victim*dsts[k]->nb[2] });
             }
         }
