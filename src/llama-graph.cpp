@@ -2608,12 +2608,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of the layers kept in the model files are read into the MoE bank, see llama_moe_bank
     llama_moe_bank_layer bank_layer;
     if (moe_bank != nullptr && cache.slots == nullptr) {
-        if (!loras->empty()) {
-            throw std::runtime_error("the MoE bank does not support LoRA adapters");
-        }
-        if (weight_before_ffn || hdmd != nullptr) {
-            throw std::runtime_error("the MoE bank does not support weights transformed before the FFN");
-        }
         bank_layer = moe_bank->build_layer(ctx0, il, n_tokens, up_exps, gate_exps, down_exps, gate_up_exps, selected_experts);
         if (bank_layer.active) {
             up_exps      = bank_layer.up;

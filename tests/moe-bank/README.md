@@ -1,11 +1,19 @@
 # MoE bank tests (Phase 07 Stage 1)
 
-Four checks for `llama_context_params::moe_bank_slots`:
+Seven checks for `llama_context_params::moe_bank_slots`:
 
 - `verify_moe_bank.sh`: fault injection. Each injected fault must change the
   logits, or stop the run with its own error. Needs the test build.
 - `verify_moe_bank_layouts.sh`: builds a merged gate_up fixture and a gate-less
   fixture, then checks flag-on logits against flag-off logits byte for byte.
+- `verify_moe_bank_mxfp4.sh`: quantizes both fixtures to MXFP4_MOE, checks
+  flag-on logits against flag-off logits, and checks that the `no-mxfp4`
+  mutation is refused with the type message.
+- `verify_moe_bank_init.sh`: checks the init-time refusals (expert tensor
+  override, A12, A14) and the mutation that removes each one.
+- `verify_moe_bank_staging.sh`: builds a 1-layer fixture whose expert slab is
+  larger than 2 MiB, checks the staging covers it, and checks that the 2 MiB
+  mutation is refused with its own message.
 - `moe_bank_lru_oracle.py`: replays a recorded top-k through the documented
   per-layer LRU rule and compares the counters with the bank log.
 - `moe_bank_slot_bytes.py`: compares every dumped resident slot with the expert
@@ -59,6 +67,49 @@ runs them with 1 and 2 threads, S = 2 and 8, and with and without the bank.
 The harness needs `--any-dims` for these files, since it otherwise accepts only
 the OLMoE dimensions. The fixture has no trailing bytes, so the read of the last
 expert rounds up past EOF and must still succeed.
+
+MXFP4 check:
+
+```sh
+WORK_DIR=/path/on/odirect/fs \
+TRACE_BIN=/path/to/olmoe_trace \
+TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
+QUANTIZE_BIN=build-release/bin/llama-quantize \
+bash tests/moe-bank/verify_moe_bank_mxfp4.sh
+```
+
+The script quantizes the same two fixtures to MXFP4_MOE, so the expert tensors
+are MXFP4 with a 32-element block. It runs the same thread and slot matrix as
+the layout check, verifies the bank sizes on the merged file, and then runs the
+`no-mxfp4` mutation, which must refuse the file at init with the type message.
+
+Staging size check:
+
+```sh
+WORK_DIR=/path/on/odirect/fs \
+TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
+QUANTIZE_BIN=build-release/bin/llama-quantize \
+bash tests/moe-bank/verify_moe_bank_staging.sh
+```
+
+The script builds a 1-layer/8-expert/top-2 fixture with a 2.25 MiB expert slab.
+The clean run must log a staging size at least as large as the slab; the
+`staging-2mib` mutation restores 2 MiB and must be refused with its own message.
+
+Init refusal check:
+
+```sh
+WORK_DIR=/path/on/odirect/fs \
+TRACE_BIN=/path/to/olmoe_trace \
+TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
+QUANTIZE_BIN=build-release/bin/llama-quantize \
+bash tests/moe-bank/verify_moe_bank_init.sh
+```
+
+The script builds one merged gate_up fixture, then runs each refusal with the
+normal build and each matching mutation with the test build. A mutation run
+must finish and produce the same logits as the reference run. It needs a harness
+with `--override-tensor PATTERN` and `--check-lora`.
 
 LRU oracle: run a trace with `olmoe_trace --mode trace`, then:
 

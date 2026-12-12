@@ -15,15 +15,24 @@ from the Phase 07 design, not the C++ code:
   - an eviction invalidates the old expert's slot mapping
 """
 import re
+import struct
 import sys
 
 import numpy as np
 
-REC = np.dtype([
-    ("prompt", "<u4"), ("token", "<u4"), ("layer", "<u2"),
-    ("phase", "<u1"), ("pad", "<u1"), ("nub", "<u2"), ("pad2", "<u2"),
-    ("topk", "<i4", (8,)), ("logits", "<f4", (64,)), ("hidden", "<u2", (2048,)),
-])
+
+def read_trace(path):
+    # the header carries the record widths, so the replay works for any model
+    with open(path, "rb") as f:
+        if f.read(8) != b"MOETR01\x00":
+            sys.exit("bad trace magic")
+        _version, n_layer, n_expert, n_used, n_embd, _rst = struct.unpack("<6i", f.read(24))
+    rec = np.dtype([
+        ("prompt", "<u4"), ("token", "<u4"), ("layer", "<u2"),
+        ("phase", "<u1"), ("pad", "<u1"), ("nub", "<u2"), ("pad2", "<u2"),
+        ("topk", "<i4", (n_used,)), ("logits", "<f4", (n_expert,)), ("hidden", "<u2", (n_embd,)),
+    ])
+    return np.fromfile(path, dtype=rec, offset=32), n_layer, n_expert, n_used, n_embd
 
 
 class Bank:
@@ -88,11 +97,10 @@ class Bank:
 
 
 def main(path, log, n_expert, n_layer, n_slots):
-    with open(path, "rb") as f:
-        if f.read(8) != b"MOETR01\x00":
-            sys.exit("bad trace magic")
-        f.read(24)
-    a = np.fromfile(path, dtype=REC, offset=32)
+    a, hdr_layer, hdr_expert, hdr_used, hdr_embd = read_trace(path)
+    if (hdr_layer, hdr_expert) != (n_layer, n_expert):
+        sys.exit("trace header has %d layers and %d experts, wanted %d and %d"
+                 % (hdr_layer, hdr_expert, n_layer, n_expert))
     dec = a[(a["phase"] == 1)]
     tokens = sorted(set((int(r["prompt"]), int(r["token"])) for r in dec))
     banks = [Bank(n_expert, n_slots) for _ in range(n_layer)]

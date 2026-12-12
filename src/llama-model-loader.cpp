@@ -1,5 +1,7 @@
 #include "llama-model-loader.h"
 
+#include "llama-moe-bank.h"
+
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -1324,6 +1326,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
 
             const std::string name = tn.str();
+#ifdef LLAMA_MOE_BANK_TESTING
+            const bool allow_override = llama_moe_bank_test_mode("allow-expert-override");
+#else
+            const bool allow_override = false;
+#endif
+            if (!allow_override && tensor_buft_overrides) {
+                for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
+                    if (std::regex_search(name, std::regex(overrides->pattern))) {
+                        throw std::runtime_error(format(
+                            "expert tensor '%s' matches --override-tensor, but the MoE bank reads expert tensors directly; remove the override or turn moe_experts_ondisk off",
+                            name.c_str()));
+                    }
+                }
+            }
             if (expert_tensors.count(name) > 0) {
                 throw std::runtime_error(format("expert tensor '%s' is created twice", name.c_str()));
             }

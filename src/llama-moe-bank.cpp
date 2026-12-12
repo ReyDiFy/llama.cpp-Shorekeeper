@@ -32,6 +32,7 @@ enum {
     TEST_SHRINK_SCRATCH   = 1 << 6,
     TEST_GATE_UP_HALF     = 1 << 7,
     TEST_DUMP             = 1 << 8,
+    TEST_STAGING_2MIB     = 1 << 9,
 };
 
 static int test_parse_mode(const char * s) {
@@ -53,6 +54,18 @@ static int test_parse_mode(const char * s) {
         else if (name == "shrink-scratch")   { res |= TEST_SHRINK_SCRATCH; }
         else if (name == "gate-up-half")     { res |= TEST_GATE_UP_HALF; }
         else if (name == "dump")             { res |= TEST_DUMP; }
+        else if (name == "staging-2mib")     { res |= TEST_STAGING_2MIB; }
+        else if (name == "allow-expert-override" ||
+                 name == "allow-a12" ||
+                 name == "allow-a14-lora" ||
+                 name == "allow-a14-llama4" ||
+                 name == "allow-a14-hdmd" ||
+                 name == "no-mxfp4" ||
+                 name == "pretend-a12" ||
+                 name == "pretend-a14-llama4" ||
+                 name == "pretend-a14-hdmd") {
+            // read by the init checks in the loader and context
+        }
         else if (!name.empty()) {
             LLAMA_LOG_ERROR("%s: unknown bank test mode '%s'\n", __func__, name.c_str());
             throw std::runtime_error("unknown MoE bank test mode");
@@ -65,6 +78,31 @@ static int test_parse_mode(const char * s) {
     return res;
 }
 
+bool llama_moe_bank_test_mode(const char * name) {
+    if (name == nullptr) {
+        return false;
+    }
+    const char * all = std::getenv("LLAMA_MOE_BANK_TEST_MODE");
+    if (all == nullptr) {
+        return false;
+    }
+    const std::string list = all;
+    const std::string want = name;
+    size_t pos = 0;
+    while (pos <= list.size()) {
+        const size_t end = list.find(',', pos);
+        const std::string cur = list.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        if (cur == want) {
+            return true;
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        pos = end + 1;
+    }
+    return false;
+}
+
 static std::atomic<uint64_t> test_eio_count{0};
 static bool test_corrupted = false;
 #endif
@@ -72,7 +110,8 @@ static bool test_corrupted = false;
 namespace {
 
 // the expert layouts the bank accepts: up+down, gate+up+down, gate_up+down
-// design adapted from ggml-org/llama.cpp PR #25294 (Junchao Lyu, MIT)
+// design adapted from ggml-org/llama.cpp PR #25294 (Junchao Lyu, MIT),
+// including the staging size: largest expert slab plus alignment slack
 enum expert_layout {
     LAYOUT_NONE = 0,
     LAYOUT_SPLIT,
@@ -107,7 +146,13 @@ struct read_task {
 };
 
 bool bank_type_ok(ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K;
+#ifdef LLAMA_MOE_BANK_TESTING
+    // mutation: remove MXFP4 from the table, the init must refuse it
+    if (type == GGML_TYPE_MXFP4 && llama_moe_bank_test_mode("no-mxfp4")) {
+        return false;
+    }
+#endif
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_MXFP4;
 }
 
 } // namespace
@@ -503,10 +548,19 @@ struct llama_moe_bank::impl {
     }
 
     void open_readers() {
+        const size_t largest = largest_expert_bytes();
         llama_moe_ssd::config cfg;
         cfg.require_direct     = true;
         cfg.max_inflight_reads = n_workers;
-        cfg.staging_bytes      = 2*1024*1024;
+        // one staging slot holds a whole expert slab; +2*4096 covers head skew
+        // and tail rounding for a 4 KiB alignment; open() rounds the slot up to
+        // the device alignment, and the read loop still chunks if the slot is smaller
+        cfg.staging_bytes      = largest + 2*4096;
+#ifdef LLAMA_MOE_BANK_TESTING
+        if (test_mode & TEST_STAGING_2MIB) {
+            cfg.staging_bytes = 2*1024*1024;
+        }
+#endif
 
         for (const auto & path : model.expert_index().shards) {
             llama_moe_ssd::reader * r = llama_moe_ssd::open(path.c_str(), cfg);
@@ -516,6 +570,28 @@ struct llama_moe_bank::impl {
                         path.c_str(), err != nullptr ? err : "unknown error"));
             }
             readers.push_back(r);
+        }
+
+        if (!readers.empty()) {
+            const llama_moe_ssd::stats st = llama_moe_ssd::get_stats(readers.front());
+            const size_t slot = st.staging_bytes_allocated / st.max_inflight_reads;
+            LLAMA_LOG_INFO("%s: MoE bank: staging %.2f MiB per read, largest expert %.2f MiB, alignment %zu\n",
+                    __func__, (double) slot / (1024.0*1024.0),
+                    largest / (1024.0*1024.0), llama_moe_ssd::get_alignment(readers.front()));
+            if (slot < largest) {
+                for (auto * r : readers) {
+                    llama_moe_ssd::close(r);
+                }
+                readers.clear();
+#ifdef LLAMA_MOE_BANK_TESTING
+                if (test_mode & TEST_STAGING_2MIB) {
+                    throw std::runtime_error(format("test hook: staging-2mib is %zu bytes, smaller than the largest expert of %zu bytes (mutation)",
+                            slot, largest));
+                }
+#endif
+                throw std::runtime_error(format("the MoE bank staging is %zu bytes, smaller than the largest expert of %zu bytes",
+                        slot, largest));
+            }
         }
     }
 
@@ -795,8 +871,10 @@ struct llama_moe_bank::impl {
         l.n_filled   = n_filled;
 
 #ifdef LLAMA_MOE_BANK_TESTING
-        if ((test_mode & TEST_CORRUPT_BYTE) && !test_corrupted && il == 0 && l.up != nullptr) {
-            ((unsigned char *) l.up->data)[0] ^= 0x5a;
+        // any layout has at least one slot tensor, corrupt the first one present
+        ggml_tensor * corrupt = l.up ? l.up : (l.gate ? l.gate : (l.down ? l.down : l.gate_up));
+        if ((test_mode & TEST_CORRUPT_BYTE) && !test_corrupted && il == 0 && corrupt != nullptr) {
+            ((unsigned char *) corrupt->data)[0] ^= 0x5a;
             test_corrupted = true;
         }
 #endif
@@ -937,6 +1015,14 @@ struct llama_moe_bank::impl {
         size_t res = 0;
         for (const auto & [key, t] : scratch) {
             res += ggml_nbytes(t);
+        }
+        return res;
+    }
+
+    size_t largest_expert_bytes() const {
+        size_t res = 0;
+        for (const auto & e : model.expert_index().entries) {
+            res = std::max<size_t>(res, e.nbytes);
         }
         return res;
     }

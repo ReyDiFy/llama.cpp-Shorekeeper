@@ -160,6 +160,35 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// the model properties the bank cannot handle, refused before any allocation or read
+static void check_moe_bank_model_support(const llama_model & model) {
+#ifdef LLAMA_MOE_BANK_TESTING
+    const bool pretend_a12    = llama_moe_bank_test_mode("pretend-a12");
+    const bool pretend_llama4 = llama_moe_bank_test_mode("pretend-a14-llama4");
+    const bool pretend_hdmd   = llama_moe_bank_test_mode("pretend-a14-hdmd");
+    const bool allow_a12      = llama_moe_bank_test_mode("allow-a12");
+    const bool allow_llama4   = llama_moe_bank_test_mode("allow-a14-llama4");
+    const bool allow_hdmd     = llama_moe_bank_test_mode("allow-a14-hdmd");
+#else
+    const bool pretend_a12    = false;
+    const bool pretend_llama4 = false;
+    const bool pretend_hdmd   = false;
+    const bool allow_a12      = false;
+    const bool allow_llama4   = false;
+    const bool allow_hdmd     = false;
+#endif
+
+    if (!allow_a12 && (pretend_a12 || (model.arch == LLM_ARCH_DEEPSEEK4 && model.hparams.dsv4_hash_layer_count > 0))) {
+        throw std::runtime_error("the MoE bank does not support deepseek4 hash-routed layers: their expert ids are not I32");
+    }
+    if (!allow_llama4 && (pretend_llama4 || model.arch == LLM_ARCH_LLAMA4)) {
+        throw std::runtime_error("the MoE bank does not support llama4 weights applied before the FFN");
+    }
+    if (!allow_hdmd && (pretend_hdmd || !model.hdmd.rot.empty())) {
+        throw std::runtime_error("the MoE bank does not support Hadamard-folded experts (prism.hadamard)");
+    }
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -361,6 +390,9 @@ llama_context::llama_context(
     }
     if (cparams.moe_bank_slots > 0 && !model.moe_experts_ondisk()) {
         throw std::runtime_error("moe_bank_slots needs moe_experts_ondisk, which keeps the expert weights in the model files");
+    }
+    if (cparams.moe_bank_slots > 0) {
+        check_moe_bank_model_support(model);
     }
 
     // resolved after flash attention, see resolve_fused_ops()
@@ -1774,11 +1806,27 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     return true;
 }
 
-void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
+bool llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
     LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
 
     if (adapters_lora_are_same(adapters, n_adapters, scales)) {
-        return;
+        return true;
+    }
+
+    size_t n_non_zero = 0;
+    for (size_t i = 0; i < n_adapters; i ++) {
+        if (scales[i] != 0.0f) {
+            n_non_zero++;
+        }
+    }
+#ifdef LLAMA_MOE_BANK_TESTING
+    const bool allow_lora = llama_moe_bank_test_mode("allow-a14-lora");
+#else
+    const bool allow_lora = false;
+#endif
+    if (moe_bank && n_non_zero > 0 && !allow_lora) {
+        LLAMA_LOG_ERROR("%s: the MoE bank does not support LoRA adapters\n", __func__);
+        return false;
     }
 
     loras.reset(new llama_adapter_loras());
@@ -1790,6 +1838,7 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
     }
 
     sched_need_reserve = true;
+    return true;
 }
 
 bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
@@ -4962,9 +5011,7 @@ int32_t llama_set_adapters_lora(
         GGML_ASSERT(n_adapters == 0 && "invalid llama_set_adapters_lora call");
     }
 
-    ctx->set_adapters_lora(adapters, n_adapters, scales);
-
-    return 0;
+    return ctx->set_adapters_lora(adapters, n_adapters, scales) ? 0 : -1;
 }
 
 int32_t llama_set_adapter_cvec(

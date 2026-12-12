@@ -34,7 +34,7 @@ run() { # name out-prefix command...
 }
 
 ARGS=(--model "$MODEL_GGUF" --prompts "$PROMPTS_DIR" --mode logits --hook off --limit 1
-      --n-predict 8 --threads 4 --max-prompt-tokens 96 --n-ctx 256
+      --n-predict 8 --threads 4 --max-prompt-tokens 96 --n-ctx 256 --any-dims
       --moe-experts-ondisk on --moe-bank-slots "$SLOTS" --repack off)
 
 # reference run from the normal build
@@ -89,7 +89,7 @@ check_error shrink-scratch "$T/shrink" "needs more than 4 distinct experts"
 
 # fewer slots than n_expert_used is refused at context init, before any decode
 run s-min "$T/s-min" "$TRACE_BIN" --model "$MODEL_GGUF" --prompts "$PROMPTS_DIR" --mode logits --hook off \
-    --limit 1 --n-predict 1 --threads 4 --max-prompt-tokens 96 --n-ctx 256 \
+    --limit 1 --n-predict 1 --threads 4 --max-prompt-tokens 96 --n-ctx 256 --any-dims \
     --moe-experts-ondisk on --moe-bank-slots 1 --repack off --out "$T/s-min"
 check_error S-min "$T/s-min" "at least n_expert_used"
 

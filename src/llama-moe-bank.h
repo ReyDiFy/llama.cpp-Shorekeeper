@@ -10,6 +10,11 @@ struct llama_model;
 struct ggml_context;
 struct ggml_tensor;
 
+#ifdef LLAMA_MOE_BANK_TESTING
+// true when LLAMA_MOE_BANK_TEST_MODE lists name, used by the init checks
+bool llama_moe_bank_test_mode(const char * name);
+#endif
+
 // the expert weights of one MoE layer, as the graph reads them from the bank
 struct llama_moe_bank_layer {
     bool active = false;

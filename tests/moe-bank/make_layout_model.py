@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # Write a tiny F32 MoE GGUF for the bank layout tests.
 #
-#   make_layout_model.py <out.gguf> <granite_swa|ernie4_5-moe>
+#   make_layout_model.py <out.gguf> <granite_swa|ernie4_5-moe> [n_layer] [n_embd] [n_ff_exp]
 #
 # granite_swa carries a merged ffn_gate_up_exps tensor, ernie4_5-moe carries
 # ffn_up_exps/ffn_down_exps without ffn_gate_exps. Both files have 4 layers,
-# 8 experts and top-2. Quantize the result with:
+# 8 experts and top-2 unless the optional sizes are given. Quantize the result
+# with:
 #   llama-quantize --pure in.gguf out.gguf Q4_K
 #
 # The olmoe.* keys are only for the trace harness, which reads them back.
@@ -124,6 +125,16 @@ def build(path: str, arch: str) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: make_layout_model.py <out.gguf> <granite_swa|ernie4_5-moe>")
-    build(sys.argv[1], sys.argv[2])
+    if len(sys.argv) < 3 or len(sys.argv) > 6:
+        raise SystemExit("usage: make_layout_model.py <out.gguf> <granite_swa|ernie4_5-moe> [n_layer] [n_embd] [n_ff_exp]")
+    path = sys.argv[1]
+    arch = sys.argv[2]
+    if len(sys.argv) >= 4:
+        N_LAYER = int(sys.argv[3])
+    if len(sys.argv) >= 5:
+        N_EMBD = int(sys.argv[4])
+    if len(sys.argv) >= 6:
+        N_FF_EXP = int(sys.argv[5])
+    if N_EMBD % N_HEAD != 0:
+        raise SystemExit("n_embd must be divisible by n_head (%d)" % N_HEAD)
+    build(path, arch)
