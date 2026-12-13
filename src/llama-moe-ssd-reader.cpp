@@ -82,6 +82,7 @@ struct stat_counters {
 // Reader implementation
 struct reader {
     int fd = -1;
+    uint64_t file_size = 0;
     config cfg;
     stats st;              // immutable after open (staging accounting)
     stat_counters stc;     // atomic counters
@@ -258,6 +259,15 @@ reader * open(const char * path, const config & cfg) {
             }
         }
     }
+
+    struct stat file_stat{};
+    if (fstat(r->fd, &file_stat) != 0) {
+        set_error_errno("fstat failed");
+        ::close(r->fd);
+        delete r;
+        return nullptr;
+    }
+    r->file_size = (uint64_t) file_stat.st_size;
 
     // Allocate staging pool
     size_t slot_size = cfg.staging_bytes;
@@ -451,6 +461,12 @@ static status do_pread_loop(reader * r, uint64_t offset, size_t size, void * dst
             done += copy_n;
             r->stc.bytes_direct.fetch_add(copy_n, std::memory_order_relaxed);
 
+            if (copy_n == 0) {
+                r->stc.io_errors.fetch_add(1, std::memory_order_relaxed);
+                set_error("short read did not advance");
+                return status::io_error;
+            }
+
             // A read that rounds up past EOF is short but still correct when it
             // returned every requested byte. Only fail if bytes are missing.
             if ((size_t)n < to_read) {
@@ -496,9 +512,9 @@ static status do_pread_loop(reader * r, uint64_t offset, size_t size, void * dst
     }
 
     if (done < size) {
-        // Zero-fill the rest (EOF behavior)
-        std::memset(dst_ptr + done, 0, size - done);
-        r->stc.short_reads.fetch_add(1, std::memory_order_relaxed);
+        r->stc.io_errors.fetch_add(1, std::memory_order_relaxed);
+        set_error("short read did not advance");
+        return status::io_error;
     }
 
     r->stc.read_calls.fetch_add(1, std::memory_order_relaxed);
@@ -520,6 +536,21 @@ status read(reader * r, uint64_t offset, size_t size, void * dst) {
     }
     if (size == 0) {
         return status::ok;
+    }
+
+    bool range_ok = offset <= r->file_size && (uint64_t) size <= r->file_size - offset;
+#ifdef LLAMA_MOE_SSD_TESTING
+    if (r->cfg.mutation_eof_old_guard) {
+        range_ok = true;
+    }
+#endif
+    if (!range_ok) {
+        r->stc.io_errors.fetch_add(1, std::memory_order_relaxed);
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "read of %zu bytes at offset %llu is past EOF of %llu bytes",
+                size, (unsigned long long) offset, (unsigned long long) r->file_size);
+        set_error(msg);
+        return status::io_error;
     }
 
     // For buffered I/O or small reads, read directly into dst
@@ -547,8 +578,9 @@ status read(reader * r, uint64_t offset, size_t size, void * dst) {
             }
         }
         if (done < size) {
-            std::memset(dst_ptr + done, 0, size - done);
-            r->stc.short_reads.fetch_add(1, std::memory_order_relaxed);
+            r->stc.io_errors.fetch_add(1, std::memory_order_relaxed);
+            set_error("short read did not advance");
+            return status::io_error;
         }
         r->stc.read_calls.fetch_add(1, std::memory_order_relaxed);
         return status::ok;

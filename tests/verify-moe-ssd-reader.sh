@@ -17,7 +17,18 @@ run() { # name, expected_exit, regex, args...
   echo "ok   $name"
 }
 
-FACTS="/home/kuchibachisa/moe-ssd-bench/facts/model_facts.json"
+# Same as run(), but wraps the binary in a timeout so a hang fails the check.
+run_to() { # timeout_sec, name, expected_exit, regex, args...
+  local tmo=$1 name=$2 want=$3 rx=$4; shift 4
+  local out rc
+  out=$(timeout "$tmo" "$BIN" "$@" 2>&1); rc=$?
+  { echo "### $name  (args: $*)  exit=$rc"; echo "$out"; echo; } >> "$LOG"
+  if [ "$rc" -ne "$want" ]; then echo "FAIL $name: exit $rc, wanted $want"; FAILS=$((FAILS+1)); return; fi
+  if ! grep -Eq "$rx" <<<"$out"; then echo "FAIL $name: output lacks /$rx/"; FAILS=$((FAILS+1)); return; fi
+  echo "ok   $name"
+}
+
+FACTS="${FACTS:-/home/kuchibachisa/moe-ssd-bench/facts/model_facts_gptoss_mxfp4.json}"
 
 # Normal cases (exit 0, output contains "ALL CHECKS PASSED")
 run exact         0 'ALL CHECKS PASSED'                      --case=exact --facts="$FACTS"
@@ -27,16 +38,21 @@ run errors        0 'ALL CHECKS PASSED'                      --case=errors
 run fallback      0 'ALL CHECKS PASSED'                      --case=fallback
 run cache         0 'ALL CHECKS PASSED'                      --case=cache
 run throughput    0 'ALL CHECKS PASSED'                      --case=throughput
+run_to 20 eof-cross 0 'ALL CHECKS PASSED'                   --case=eof-cross
+run_to 20 eof-short 0 'ALL CHECKS PASSED'                   --case=eof-short
+run_to 20 eof-exact 0 'ALL CHECKS PASSED'                   --case=eof-exact
+run_to 20 eof-start 0 'ALL CHECKS PASSED'                   --case=eof-start
 
 # Mutation cases (exit 1, distinct mutation message per mode)
 run mut-ignore-skew        1 'MUTATION DETECTED \(mode=ignore-skew\)'        --case=mutations --mutate=ignore-skew
 run mut-no-pread-loop      1 'MUTATION DETECTED \(mode=no-pread-loop\)'      --case=mutations --mutate=no-pread-loop
 run mut-fail-staging-alloc 1 'MUTATION DETECTED \(mode=fail-staging-alloc\)' --case=mutations --mutate=fail-staging-alloc
+run_to 20 mut-eof-old-guard 1 'MUTATION DETECTED \(mode=eof-old-guard\)'    --case=mutations --mutate=eof-old-guard
 
 # ASan runs
 if [ -n "$ASAN" ]; then
   # Normal cases with ASan (should pass without sanitizer errors)
-  for c in exact synthetic concurrency errors fallback cache throughput; do
+  for c in exact synthetic concurrency errors fallback cache throughput eof-cross eof-short eof-exact eof-start; do
     if [ "$c" = "exact" ]; then
       out=$(ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 "$ASAN" --case=$c --facts="$FACTS" 2>&1); rc=$?
     elif [ "$c" = "synthetic" ]; then
@@ -66,7 +82,7 @@ fi
 
 # TSan runs (OpenMP must be off for TSan)
 if [ -n "$TSAN" ]; then
-  for c in exact synthetic concurrency errors fallback cache; do
+  for c in exact synthetic concurrency errors fallback cache eof-cross eof-short eof-exact eof-start; do
     if [ "$c" = "exact" ]; then
       out=$(TSAN_OPTIONS=halt_on_error=0 "$TSAN" --case=$c --facts="$FACTS" 2>&1); rc=$?
     elif [ "$c" = "synthetic" ]; then

@@ -51,6 +51,8 @@ struct config {
     bool mutation_fail_staging_alloc = false;
     // Mutation (d): keep the old error on a read rounded past EOF
     bool mutation_eof_no_fix = false;
+    // Mutation (e): skip the up-front past-EOF range check (restores the old guard)
+    bool mutation_eof_old_guard = false;
 #endif
 };
 

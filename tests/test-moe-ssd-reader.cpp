@@ -51,7 +51,11 @@ enum Case {
     CASE_MUTATIONS = 128,
     // Not part of CASE_ALL: it requires a Release build and a longer cold run
     CASE_THROUGHPUT_SWEEP = 256,
-    CASE_ALL = 255
+    CASE_EOF_CROSS = 512,
+    CASE_EOF_SHORT = 1024,
+    CASE_EOF_EXACT = 2048,
+    CASE_EOF_START = 4096,
+    CASE_ALL = 255 | CASE_EOF_CROSS | CASE_EOF_SHORT | CASE_EOF_EXACT | CASE_EOF_START
 };
 
 enum Mutation {
@@ -59,7 +63,8 @@ enum Mutation {
     MUT_IGNORE_SKEW = 1,
     MUT_NO_PREAD_LOOP = 2,
     MUT_FAIL_STAGING_ALLOC = 4,
-    MUT_EOF_NO_FIX = 8
+    MUT_EOF_NO_FIX = 8,
+    MUT_EOF_OLD_GUARD = 16
 };
 
 static const char * mutation_name(int m) {
@@ -68,6 +73,7 @@ static const char * mutation_name(int m) {
         case MUT_NO_PREAD_LOOP: return "no-pread-loop";
         case MUT_FAIL_STAGING_ALLOC: return "fail-staging-alloc";
         case MUT_EOF_NO_FIX: return "eof-no-fix";
+        case MUT_EOF_OLD_GUARD: return "eof-old-guard";
         default: return "none";
     }
 }
@@ -80,8 +86,8 @@ static size_t g_test_size_mb = 64;
 static void print_usage(const char * prog) {
     std::fprintf(stderr,
         "Usage: %s [--facts=PATH] [--case=CASE] [--mutate=MODE] [--size=MB]\n"
-        "  CASE: exact, synthetic, concurrency, errors, fallback, cache, throughput, throughput-sweep, mutations, all\n"
-        "  MODE: none, ignore-skew, no-pread-loop, fail-staging-alloc, eof-no-fix\n"
+        "  CASE: exact, synthetic, concurrency, errors, fallback, cache, throughput, throughput-sweep, mutations, eof-cross, eof-short, eof-exact, eof-start, all\n"
+        "  MODE: none, ignore-skew, no-pread-loop, fail-staging-alloc, eof-no-fix, eof-old-guard\n"
         "  SIZE: test file size in MiB (default 64)\n", prog);
 }
 
@@ -101,6 +107,10 @@ static bool parse_args(int argc, char ** argv) {
             else if (v == "throughput") g_case_mask = CASE_THROUGHPUT;
             else if (v == "throughput-sweep") g_case_mask = CASE_THROUGHPUT_SWEEP;
             else if (v == "mutations") g_case_mask = CASE_MUTATIONS;
+            else if (v == "eof-cross") g_case_mask = CASE_EOF_CROSS;
+            else if (v == "eof-short") g_case_mask = CASE_EOF_SHORT;
+            else if (v == "eof-exact") g_case_mask = CASE_EOF_EXACT;
+            else if (v == "eof-start") g_case_mask = CASE_EOF_START;
             else if (v == "all") g_case_mask = CASE_ALL;
             else { std::fprintf(stderr, "Unknown case: %s\n", v.c_str()); return false; }
         } else if (arg.rfind("--mutate=", 0) == 0) {
@@ -110,6 +120,7 @@ static bool parse_args(int argc, char ** argv) {
             else if (v == "no-pread-loop") g_mutation = MUT_NO_PREAD_LOOP;
             else if (v == "fail-staging-alloc") g_mutation = MUT_FAIL_STAGING_ALLOC;
             else if (v == "eof-no-fix") g_mutation = MUT_EOF_NO_FIX;
+            else if (v == "eof-old-guard") g_mutation = MUT_EOF_OLD_GUARD;
             else { std::fprintf(stderr, "Unknown mutation: %s\n", v.c_str()); return false; }
         } else if (arg.rfind("--size=", 0) == 0) {
             g_test_size_mb = std::stoull(arg.substr(7));
@@ -571,7 +582,7 @@ static bool test_errors() {
         }
     }
 
-    // Test 6: a read that ends before all requested bytes is still an error
+    // Test 6: a read whose range ends past EOF is an error
     {
         const char * short_file = "/home/kuchibachisa/moe-ssd-bench/tmp/short_eof_test.bin";
         if (!create_synthetic_file(short_file, 1) || truncate(short_file, 4096) != 0) {
@@ -588,7 +599,7 @@ static bool test_errors() {
                 auto st = llama_moe_ssd::read(r, 0, 8192, buf.data());
                 CHECK("eof_short_status", st == llama_moe_ssd::status::io_error);
                 const char * err = llama_moe_ssd::get_last_error();
-                CHECK("eof_short_message", err && std::strstr(err, "short read did not advance") != nullptr);
+                CHECK("eof_short_message", err && std::strstr(err, "past EOF") != nullptr);
                 if (err) {
                     std::printf("  short read error: %s\n", err);
                 }
@@ -599,6 +610,97 @@ static bool test_errors() {
     }
 
     unlink(test_file);
+    return failed == 0;
+}
+
+// ---------------------------------------------------------------- Test: reads at or past EOF
+enum eof_case {
+    EOF_CROSS,
+    EOF_SHORT,
+    EOF_EXACT,
+    EOF_START
+};
+
+static bool test_eof(eof_case which) {
+    const char * names[] = {"cross", "short", "exact", "start"};
+    std::printf("=== CASE: eof-%s ===\n", names[which]);
+    int checks = 0, failed = 0;
+
+    const char * path = "/home/kuchibachisa/moe-ssd-bench/tmp/eof_case_test.bin";
+    const size_t file_size = which == EOF_SHORT ? 4096 : 8000;
+    if (!create_synthetic_file(path, 1) || truncate(path, (off_t) file_size) != 0) {
+        std::printf("FAIL: create eof_case_test.bin\n");
+        return false;
+    }
+
+    llama_moe_ssd::config cfg;
+    cfg.require_direct = true;
+    cfg.max_inflight_reads = 1;
+
+    auto * r = llama_moe_ssd::open(path, cfg);
+    CHECK("open_eof", r != nullptr);
+    if (r) {
+        auto expect_error = [&](const char * tag, uint64_t offset, size_t size) {
+            std::vector<uint8_t> buf(size, 0xAA);
+            const auto st = llama_moe_ssd::read(r, offset, size, buf.data());
+            CHECK(tag, st == llama_moe_ssd::status::io_error);
+            const char * err = llama_moe_ssd::get_last_error();
+            run_checks(&checks, &failed, "eof_message",
+                    err != nullptr && std::strstr(err, "past EOF") != nullptr, "error names EOF");
+            bool untouched = true;
+            for (uint8_t b : buf) {
+                if (b != 0xAA) { untouched = false; break; }
+            }
+            run_checks(&checks, &failed, "eof_dst_untouched", untouched, "dst changed on error");
+            if (err) {
+                std::printf("  %s: status=%d error='%s'\n", tag, (int) st, err);
+            }
+        };
+
+        switch (which) {
+            case EOF_CROSS:
+                // range [4000, 8096) crosses the 8000-byte EOF
+                expect_error("eof_cross_status", 4000, 4096);
+                break;
+            case EOF_SHORT:
+                // range [0, 8192) extends past the 4096-byte EOF
+                expect_error("eof_short_status", 0, 8192);
+                break;
+            case EOF_EXACT:
+                {
+                    // range [4000, 8000) ends exactly at EOF and must succeed
+                    std::vector<uint8_t> buf(4000);
+                    const auto st = llama_moe_ssd::read(r, 4000, buf.size(), buf.data());
+                    CHECK("eof_exact_status", st == llama_moe_ssd::status::ok);
+                    bool data_ok = true;
+                    for (size_t i = 0; i < buf.size(); ++i) {
+                        const uint64_t idx = 4000 + i;
+                        const uint8_t expected = (uint8_t)(idx ^ (idx >> 8) ^ (idx >> 16) ^ (idx >> 24));
+                        if (buf[i] != expected) { data_ok = false; break; }
+                    }
+                    CHECK("eof_exact_data", data_ok);
+                    const auto stats = llama_moe_ssd::get_stats(r);
+                    CHECK("eof_exact_no_io_error", stats.io_errors == 0);
+                }
+                break;
+            case EOF_START:
+                // a range starting at EOF, and one starting past EOF
+                expect_error("eof_start_status", 8000, 4096);
+                expect_error("eof_past_status", 8100, 4096);
+                break;
+        }
+
+        const auto stats = llama_moe_ssd::get_stats(r);
+        if (which != EOF_EXACT) {
+            CHECK("eof_io_error_counted", stats.io_errors >= 1);
+        }
+        llama_moe_ssd::close(r);
+    } else {
+        failed++;
+    }
+
+    unlink(path);
+    std::printf("  checks=%d failed=%d\n", checks, failed);
     return failed == 0;
 }
 
@@ -823,6 +925,11 @@ static bool test_mutations() {
         unlink(test_file);
         return false;
     }
+    if (g_mutation == MUT_EOF_OLD_GUARD && truncate(test_file, 4096) != 0) {
+        std::printf("FAIL: truncate mutation file\n");
+        unlink(test_file);
+        return false;
+    }
 
     llama_moe_ssd::config cfg;
     cfg.require_direct = true;
@@ -846,6 +953,10 @@ static bool test_mutations() {
             cfg.mutation_eof_no_fix = true;
             std::printf("  mutation: eof-no-fix\n");
             break;
+        case MUT_EOF_OLD_GUARD:
+            cfg.mutation_eof_old_guard = true;
+            std::printf("  mutation: eof-old-guard\n");
+            break;
         default:
             break;
     }
@@ -858,16 +969,26 @@ static bool test_mutations() {
     }
 
     // Use 2 MiB read to require multiple pread calls (staging buffer is 1 MiB).
-    // The EOF mutation reads a small tail range that rounds past EOF.
-    const size_t test_size = g_mutation == MUT_EOF_NO_FIX ? 4096 : 2 * 1024 * 1024;
+    // The EOF mutations read a small range that rounds past EOF.
+    const size_t test_size = g_mutation == MUT_EOF_NO_FIX ? 4096 :
+                             g_mutation == MUT_EOF_OLD_GUARD ? 8192 : 2 * 1024 * 1024;
     std::vector<uint8_t> buf(test_size);
     // Use offset 5000 which is not 4096-aligned (skew = 5000 % 4096 = 904)
-    const uint64_t test_offset = 5000;
+    const uint64_t test_offset = g_mutation == MUT_EOF_OLD_GUARD ? 0 : 5000;
     auto st = llama_moe_ssd::read(r, test_offset, test_size, buf.data()); // Offset with skew
 
     bool detected = false;
     if (st != llama_moe_ssd::status::ok) {
-        if (g_mutation == MUT_EOF_NO_FIX) {
+        if (g_mutation == MUT_EOF_OLD_GUARD) {
+            // The range check is gone, so a past-EOF read reports the vague short-read error
+            const char * err = llama_moe_ssd::get_last_error();
+            if (err && std::strstr(err, "past EOF") == nullptr) {
+                detected = true;
+                std::printf("  mutation eof-old-guard: past-EOF read reported '%s' instead of an EOF range error\n", err);
+            } else {
+                std::printf("  unexpected error: %s\n", err ? err : "(none)");
+            }
+        } else if (g_mutation == MUT_EOF_NO_FIX) {
             const char * err = llama_moe_ssd::get_last_error();
             if (err && std::strstr(err, "short read did not advance") != nullptr) {
                 detected = true;
@@ -1116,6 +1237,18 @@ int main(int argc, char ** argv) {
             return 3;
         }
         if (!detected) all_ok = false;
+    }
+    if (g_case_mask & CASE_EOF_CROSS) {
+        if (!test_eof(EOF_CROSS)) all_ok = false;
+    }
+    if (g_case_mask & CASE_EOF_SHORT) {
+        if (!test_eof(EOF_SHORT)) all_ok = false;
+    }
+    if (g_case_mask & CASE_EOF_EXACT) {
+        if (!test_eof(EOF_EXACT)) all_ok = false;
+    }
+    if (g_case_mask & CASE_EOF_START) {
+        if (!test_eof(EOF_START)) all_ok = false;
     }
 
     std::printf("\n=== SUMMARY ===\n");
