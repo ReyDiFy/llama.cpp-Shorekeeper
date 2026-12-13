@@ -5,7 +5,7 @@ Usage:
   moe_bank_lru_oracle.py <trace-file> <bank-log> <n-expert> <n-layer> <n-slots>
                          [--skip-prefill-decode]
 
-The trace is an MOETR01 dump from olmoe_trace. The log must contain the bank
+The trace is an MOETR01 dump from moe_bank_trace. The log must contain the bank
 line "MoE bank: N hits, N misses, N evictions". The replay implements the rule
 from the Phase 07 design, not the C++ code:
 
@@ -21,7 +21,7 @@ per-layer bank. In a prefill batch that is the last layer, which is cropped to
 the output token, so the trace shows it as a layer with a single row. The
 replay derives those accesses from the trace: for each prompt, every phase 0
 layer with exactly one row is a bank access, applied before that prompt's
-decode tokens. One ubatch per prompt is assumed; olmoe_trace rejects splits.
+decode tokens. One ubatch per prompt is assumed; moe_bank_trace rejects splits.
 
 --skip-prefill-decode is the mutation for the test: it must make the replay
 disagree with the bank counters.

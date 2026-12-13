@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -385,13 +387,21 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_bank_slots      = params.moe_bank_slots;
+    cparams.moe_bank_budget_mib = params.moe_bank_budget_mib;
     if (cparams.moe_bank_slots < 0) {
         throw std::runtime_error("moe_bank_slots must not be negative");
     }
-    if (cparams.moe_bank_slots > 0 && !model.moe_experts_ondisk()) {
-        throw std::runtime_error("moe_bank_slots needs moe_experts_ondisk, which keeps the expert weights in the model files");
+    if (cparams.moe_bank_budget_mib < 0) {
+        throw std::runtime_error("moe_bank_budget_mib must not be negative");
     }
-    if (cparams.moe_bank_slots > 0) {
+    if (cparams.moe_bank_slots > 0 && cparams.moe_bank_budget_mib > 0) {
+        LLAMA_LOG_INFO("%s: moe_bank_slots = %d is set, the %d MiB MoE bank budget is ignored\n",
+                __func__, cparams.moe_bank_slots, cparams.moe_bank_budget_mib);
+    }
+    if ((cparams.moe_bank_slots > 0 || cparams.moe_bank_budget_mib > 0) && !model.moe_experts_ondisk()) {
+        throw std::runtime_error("the MoE bank needs moe_experts_ondisk, which keeps the expert weights in the model files");
+    }
+    if (cparams.moe_bank_slots > 0 || cparams.moe_bank_budget_mib > 0) {
         check_moe_bank_model_support(model);
     }
 
@@ -633,17 +643,25 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            if (cparams.moe_bank_slots > 0) {
-                throw std::runtime_error("moe_bank_slots and moe_cache_size cannot be used together");
+            if (cparams.moe_bank_slots > 0 || cparams.moe_bank_budget_mib > 0) {
+                throw std::runtime_error("moe_bank_slots/moe_bank_budget_mib and moe_cache_size cannot be used together");
             }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
         if (cparams.moe_bank_slots > 0) {
             moe_bank = std::make_unique<llama_moe_bank>(model, cparams.moe_bank_slots);
+        } else if (cparams.moe_bank_budget_mib > 0) {
+            // start from the minimum and let the budget pick the final count after the sizes are known
+            moe_bank = std::make_unique<llama_moe_bank>(model, (int32_t) model.hparams.n_expert_used_max());
         }
 
         sched_reserve();
+
+        if (moe_bank) {
+            moe_bank_apply_budget();
+            moe_bank_preflight();
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -977,6 +995,137 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+size_t llama_context::moe_bank_fixed_bytes() const {
+    size_t res = 0;
+    if (moe_bank) {
+        res += moe_bank->scratch_bytes();
+        res += moe_bank->staging_bytes();
+    }
+    for (const auto & [buft, size] : model.memory_breakdown()) {
+        res += size;
+    }
+    if (memory) {
+        for (const auto & [buft, size] : memory->memory_breakdown()) {
+            res += size;
+        }
+    }
+    for (const auto & backend : backends) {
+        res += ggml_backend_sched_get_buffer_size(sched.get(), backend.get());
+    }
+    return res;
+}
+
+size_t llama_context::moe_bank_available_bytes() {
+    char buf[128];
+
+    // cgroup v2 limit, when the file holds a number instead of "max"
+    FILE * f = std::fopen("/sys/fs/cgroup/memory.max", "rb");
+    if (f) {
+        const bool got = std::fgets(buf, sizeof(buf), f) != nullptr;
+        std::fclose(f);
+        if (got && std::strncmp(buf, "max", 3) != 0) {
+            char * end = nullptr;
+            const unsigned long long v = std::strtoull(buf, &end, 10);
+            if (end != buf && v > 0) {
+                return (size_t) v;
+            }
+        }
+    }
+
+    // otherwise the memory the kernel expects to be available without swapping
+    f = std::fopen("/proc/meminfo", "rb");
+    if (f) {
+        while (std::fgets(buf, sizeof(buf), f)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(buf, "MemAvailable: %llu kB", &kb) == 1) {
+                std::fclose(f);
+                return (size_t) kb * 1024;
+            }
+        }
+        std::fclose(f);
+    }
+    return 0;
+}
+
+void llama_context::moe_bank_apply_budget() {
+    if (!moe_bank || cparams.moe_bank_slots > 0 || cparams.moe_bank_budget_mib <= 0) {
+        return;
+    }
+
+#ifdef LLAMA_MOE_BANK_TESTING
+    if (llama_moe_bank_test_mode("no-preflight")) {
+        LLAMA_LOG_WARN("%s: MoE bank budget selection disabled by the test mutation\n", __func__);
+        return;
+    }
+#endif
+
+    const int32_t n_used   = (int32_t) model.hparams.n_expert_used_max();
+    const int32_t n_expert = (int32_t) model.hparams.n_expert;
+    const size_t  fixed    = moe_bank_fixed_bytes();
+    const size_t  per_slot = moe_bank->expert_bytes_per_slot();
+    const size_t  budget   = (size_t) cparams.moe_bank_budget_mib * 1024 * 1024;
+
+    int32_t best = -1;
+    if (per_slot > 0 && budget > fixed) {
+        best = (int32_t) std::min<size_t>((budget - fixed)/per_slot, (size_t) n_expert);
+    }
+    if (best < n_used) {
+        throw std::runtime_error(format(
+                "MoE bank: the %d MiB budget cannot hold the minimum of %d slots per layer"
+                " (bank needs %.2f MiB over a fixed %.2f MiB)",
+                cparams.moe_bank_budget_mib, n_used,
+                (double) per_slot * n_used / (1024.0*1024.0), (double) fixed / (1024.0*1024.0)));
+    }
+
+    if (best != moe_bank->n_slots()) {
+        LLAMA_LOG_INFO("%s: MoE bank budget %d MiB selects %d slots per layer\n",
+                __func__, cparams.moe_bank_budget_mib, best);
+        moe_bank = std::make_unique<llama_moe_bank>(model, best);
+        // the bank tensors are read by the reserve graph, so reserve again
+        sched_need_reserve = true;
+        sched_reserve();
+    }
+}
+
+void llama_context::moe_bank_preflight() {
+    if (!moe_bank) {
+        return;
+    }
+
+#ifdef LLAMA_MOE_BANK_TESTING
+    if (llama_moe_bank_test_mode("no-preflight")) {
+        LLAMA_LOG_WARN("%s: MoE bank preflight disabled by the test mutation\n", __func__);
+        return;
+    }
+#endif
+
+    const size_t fixed = moe_bank_fixed_bytes();
+    const size_t needed = fixed + moe_bank->bank_bytes();
+    const size_t avail = moe_bank_available_bytes();
+    if (avail == 0) {
+        LLAMA_LOG_WARN("%s: cannot read the memory limit, skipping the MoE bank preflight\n", __func__);
+        return;
+    }
+
+    const double mib = 1024.0*1024.0;
+    if (needed <= avail) {
+        LLAMA_LOG_INFO("%s: MoE bank: %.2f MiB needed, %.2f MiB available\n",
+                __func__, (double) needed/mib, (double) avail/mib);
+        return;
+    }
+
+    // report the largest count that would fit, but never pick it silently
+    const size_t  per_slot = moe_bank->expert_bytes_per_slot();
+    int32_t best = 0;
+    if (per_slot > 0 && avail > fixed) {
+        best = (int32_t) std::min<size_t>((avail - fixed)/per_slot, (size_t) model.hparams.n_expert);
+    }
+    throw std::runtime_error(format(
+            "MoE bank needs %.2f MiB for %d slots per layer, but only %.2f MiB are available;"
+            " the largest that fits is %d slots per layer",
+            (double) needed/mib, moe_bank->n_slots(), (double) avail/mib, best));
 }
 
 void llama_context::synchronize() {
@@ -4605,6 +4754,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.moe_bank_budget_mib         =*/ 0,
     };
 
     return result;

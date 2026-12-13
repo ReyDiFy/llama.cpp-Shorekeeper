@@ -67,6 +67,11 @@ public:
 
     size_t bank_bytes()    const;
     size_t scratch_bytes() const;
+    // bytes of all experts of one slot per layer, without the slot maps
+    size_t expert_bytes_per_slot() const;
+    // bytes of the direct-I/O staging of all readers
+    size_t staging_bytes() const;
+    int32_t n_slots() const;
 
 private:
     struct impl;

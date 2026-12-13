@@ -451,6 +451,11 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // total memory budget in MiB for the MoE bank, 0 = disabled
+        // the bank picks the largest slots per layer that fit after the resident weights, scratch, KV cache,
+        // compute buffers and staging; moe_bank_slots wins when both are set [EXPERIMENTAL]
+        int32_t moe_bank_budget_mib;
     };
 
     struct llama_model_tensor_override {

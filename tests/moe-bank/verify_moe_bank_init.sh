@@ -16,10 +16,10 @@
 #   QUANTIZE_BIN    llama-quantize of the normal build
 #   WORK_DIR        output directory on a filesystem that supports O_DIRECT
 # Optional:
-#   TRACE_BIN       olmoe_trace against the normal build
-#                   (default: $BUILD_DIR/bin/olmoe_trace)
-#   TRACE_TEST_BIN  olmoe_trace against the LLAMA_MOE_BANK_TESTING build
-#                   (default: $TEST_BUILD_DIR/bin/olmoe_trace)
+#   TRACE_BIN       moe_bank_trace against the normal build
+#                   (default: $BUILD_DIR/bin/moe_bank_trace)
+#   TRACE_TEST_BIN  moe_bank_trace against the LLAMA_MOE_BANK_TESTING build
+#                   (default: $TEST_BUILD_DIR/bin/moe_bank_trace)
 #   BUILD_DIR       normal build (default: $REPO_DIR/build-release)
 #   TEST_BUILD_DIR  test build (default: $REPO_DIR/build-banktest)
 #   PYTHON          python with gguf-py importable (default: python3)
@@ -29,13 +29,26 @@
 # Exit 0 only if every check passes.
 set -u
 
+TIER=fast
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tier)   TIER="${2:?--tier needs a value}"; shift 2 ;;
+        --tier=*) TIER="${1#*=}"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "$TIER" != "fast" ]; then
+    echo "$(basename "$0") is a fast-tier script (got $TIER); run verify_moe_bank_slow.sh --tier slow" >&2
+    exit 2
+fi
+
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 BUILD_DIR="${BUILD_DIR:-$REPO_DIR/build-release}"
 TEST_BUILD_DIR="${TEST_BUILD_DIR:-$REPO_DIR/build-banktest}"
-TRACE_BIN="${TRACE_BIN:-$BUILD_DIR/bin/olmoe_trace}"
-TRACE_TEST_BIN="${TRACE_TEST_BIN:-$TEST_BUILD_DIR/bin/olmoe_trace}"
-[ -x "$TRACE_BIN" ] || { echo "TRACE_BIN is not executable: $TRACE_BIN (build the olmoe_trace target)"; exit 2; }
-[ -x "$TRACE_TEST_BIN" ] || { echo "TRACE_TEST_BIN is not executable: $TRACE_TEST_BIN (build the olmoe_trace target)"; exit 2; }
+TRACE_BIN="${TRACE_BIN:-$BUILD_DIR/bin/moe_bank_trace}"
+TRACE_TEST_BIN="${TRACE_TEST_BIN:-$TEST_BUILD_DIR/bin/moe_bank_trace}"
+[ -x "$TRACE_BIN" ] || { echo "TRACE_BIN is not executable: $TRACE_BIN (build the moe_bank_trace target)"; exit 2; }
+[ -x "$TRACE_TEST_BIN" ] || { echo "TRACE_TEST_BIN is not executable: $TRACE_TEST_BIN (build the moe_bank_trace target)"; exit 2; }
 : "${QUANTIZE_BIN:?set QUANTIZE_BIN to llama-quantize}"
 : "${WORK_DIR:?set WORK_DIR to a directory on a filesystem with O_DIRECT}"
 PYTHON="${PYTHON:-python3}"
@@ -73,7 +86,7 @@ run() { # name out-prefix command...
 
 ARGS=(--model merged-q4.gguf --prompts "$WORK_DIR/prompts" --mode logits --hook off
       --limit 1 --n-predict 8 --max-prompt-tokens 16 --n-ctx 128 --repack off
-      --any-dims --threads 2 --moe-experts-ondisk on --moe-bank-slots 8)
+      --threads 2 --moe-experts-ondisk on --moe-bank-slots 8)
 OVERRIDE='blk\.[0-9]+\.ffn_.*_exps\.weight'
 
 run ref "$WORK_DIR/ref" "$TRACE_BIN" "${ARGS[@]}" --out "$WORK_DIR/ref"

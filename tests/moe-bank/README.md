@@ -1,9 +1,37 @@
-# MoE bank tests (Phase 07 Stage 1)
+# MoE bank tests
 
-Seven checks for `llama_context_params::moe_bank_slots`:
+Checks for `llama_context_params::moe_bank_slots` and `moe_bank_budget_mib`.
+
+Two tiers:
+
+- `--tier fast`: synthetic fixtures only, no real model needed.
+- `--tier slow`: the real gpt-oss-20b MXFP4 oracle on t01/t02/t03 against cached
+  flag-off logits, plus timings and sanitizer runs.
+
+Use the dispatcher or a single script:
+
+```sh
+# fast, synthetic fixtures only
+WORK_DIR=/path/on/odirect/fs QUANTIZE_BIN=build-release/bin/llama-quantize \
+  bash tests/moe-bank/run_tier.sh --tier fast
+
+# slow, real model
+GPTOSS_MODEL=/path/to/gpt-oss-20b-MXFP4.gguf PROMPTS_DIR=/path/to/prompts \
+  bash tests/moe-bank/run_tier.sh --tier slow
+
+# slow, under ASan/UBSan
+GPTOSS_MODEL=... PROMPTS_DIR=... SANITIZER_TRACE_BIN=build-sanitize/bin/moe_bank_trace \
+  bash tests/moe-bank/run_tier.sh --tier slow --sanitizer
+```
+
+`WORK_DIR` must support `O_DIRECT`; `/tmp` is often tmpfs and fails at bank open.
+
+## Fast scripts
 
 - `verify_moe_bank.sh`: fault injection. Each injected fault must change the
-  logits, or stop the run with its own error. Needs the test build.
+  logits, or stop the run with its own error. Also checks that explicit
+  `moe_bank_slots` wins over `moe_bank_budget_mib` and that fewer slots than
+  `n_expert_used` is refused. Needs the test build.
 - `verify_moe_bank_layouts.sh`: builds a merged gate_up fixture and a gate-less
   fixture, then checks flag-on logits against flag-off logits byte for byte.
 - `verify_moe_bank_mxfp4.sh`: quantizes both fixtures to MXFP4_MOE, checks
@@ -22,115 +50,53 @@ Seven checks for `llama_context_params::moe_bank_slots`:
 - `moe_bank_slot_bytes.py`: compares every dumped resident slot with the expert
   bytes at the tensor offsets in the GGUF file.
 
+## Slow script
+
+`verify_moe_bank_slow.sh` needs `GPTOSS_MODEL` and `PROMPTS_DIR`. For each of
+`t01`, `t02`, `t03` it reuses a cached flag-off reference of the logits and
+requires the bank logits to match it byte for byte. Timings are measured every
+run and are not cached. It also runs S=4 and S=8 explicitly (both must accept),
+checks that a 5120 MiB budget selects 8 slots per layer, and that 3584 MiB is
+refused. The `no-preflight` test mutation removes that refusal.
+
+The cache lives in `~/moe-ssd-bench/refs/` and is keyed by the model SHA-256,
+the prompt id, the token counts and the repack setting. A missing entry is
+computed once. See `ref_cache.sh`.
+
 ## Builds
 
 The default build is enough for the logits reference:
 
 ```sh
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release --target llama -j
+cmake --build build-release --target llama moe_bank_trace -j
 ```
 
-The fault injection points are compiled out unless the option is on:
+The fault injection points and the `no-preflight` mutation are compiled out
+unless the option is on:
 
 ```sh
 cmake -S . -B build-banktest -DCMAKE_BUILD_TYPE=Release -DLLAMA_MOE_BANK_TESTING=ON -DLLAMA_BUILD_TESTS=ON
-cmake --build build-banktest --target llama olmoe_trace -j
+cmake --build build-banktest --target llama moe_bank_trace -j
 ```
 
-Both builds carry the `olmoe_trace` target from `tests/moe-bank/olmoe_trace.cpp`.
-The scripts default to `build-release/bin/olmoe_trace` and
-`build-banktest/bin/olmoe_trace` and accept `TRACE_BIN` and `TRACE_TEST_BIN` as
-overrides.
+Both builds carry the `moe_bank_trace` target from
+`tests/moe-bank/moe_bank_trace.cpp`. The scripts default to
+`build-release/bin/moe_bank_trace` and `build-banktest/bin/moe_bank_trace` and
+accept `TRACE_BIN`, `TRACE_TEST_BIN` and `SANITIZER_TRACE_BIN` as overrides.
 
-## Run
-
-```sh
-MODEL_GGUF=/path/to/moe.gguf \
-PROMPTS_DIR=/path/to/prompts \
-bash tests/moe-bank/verify_moe_bank.sh
-```
-
-The script runs the clean bank, then each mutation, in `WORK_DIR` (default
-`$TMPDIR/moe-bank.$$`). It exits 0 only if all eight checks pass.
-
-Layout check:
-
-```sh
-WORK_DIR=/path/on/odirect/fs \
-QUANTIZE_BIN=build-release/bin/llama-quantize \
-bash tests/moe-bank/verify_moe_bank_layouts.sh
-```
-
-The script writes two small GGUFs with 4 layers, 8 experts and top-2, then
-runs them with 1 and 2 threads, S = 2 and 8, and with and without the bank.
-`WORK_DIR` must support O_DIRECT; `/tmp` is often tmpfs and fails at bank open.
-The harness needs `--any-dims` for these files, since it otherwise accepts only
-the OLMoE dimensions. The fixture has no trailing bytes, so the read of the last
-expert rounds up past EOF and must still succeed.
-
-MXFP4 check:
-
-```sh
-WORK_DIR=/path/on/odirect/fs \
-QUANTIZE_BIN=build-release/bin/llama-quantize \
-bash tests/moe-bank/verify_moe_bank_mxfp4.sh
-```
-
-The script quantizes the same two fixtures to MXFP4_MOE, so the expert tensors
-are MXFP4 with a 32-element block. It runs the same thread and slot matrix as
-the layout check, verifies the bank sizes on the merged file, and then runs the
-`no-mxfp4` mutation, which must refuse the file at init with the type message.
-
-Staging size check:
-
-```sh
-WORK_DIR=/path/on/odirect/fs \
-QUANTIZE_BIN=build-release/bin/llama-quantize \
-bash tests/moe-bank/verify_moe_bank_staging.sh
-```
-
-The script builds a 1-layer/8-expert/top-2 fixture with a 2.25 MiB expert slab.
-The clean run must log a staging size at least as large as the slab; the
-`staging-2mib` mutation restores 2 MiB and must be refused with its own message.
-
-Init refusal check:
-
-```sh
-WORK_DIR=/path/on/odirect/fs \
-QUANTIZE_BIN=build-release/bin/llama-quantize \
-bash tests/moe-bank/verify_moe_bank_init.sh
-```
-
-The script builds one merged gate_up fixture, then runs each refusal with the
-normal build and each matching mutation with the test build. A mutation run
-must finish and produce the same logits as the reference run. It needs a harness
-with `--override-tensor PATTERN` and `--check-lora`.
-
-LRU oracle: run a trace with `olmoe_trace --mode trace`, then:
-
-```sh
-python3 tests/moe-bank/moe_bank_lru_oracle.py bank_trace bank_trace.log <n_expert> <n_layer> <n_slots>
-```
-
-Slot bytes: dump the slots from the test build, then compare:
-
-```sh
-LLAMA_MOE_BANK_TEST_MODE=dump LLAMA_MOE_BANK_DUMP_DIR=/tmp/dump \
-  olmoe_trace_banktest ... --moe-bank-slots 8 --repack off
-python3 tests/moe-bank/moe_bank_slot_bytes.py /path/to/moe.gguf /tmp/dump
-```
-
-The dump is written when the test-build context is destroyed, so the run must
-exit normally.
+The harness sizes its trace records from the model metadata
+(`<arch>.expert_count`, `<arch>.expert_used_count`), so it works with any MoE
+GGUF and needs no dimension override.
 
 ## Outside this repository
 
-- A q4_K/q6_K MoE GGUF and a prompt directory. The tests were run on
-  OLMoE-1B-7B-0924 Q4_K_M with 16 layers and 64 experts.
+- `gpt-oss-20b-MXFP4.gguf` and a prompt manifest with t01, t02, t03 for the
+  slow tier.
 - `QUANTIZE_BIN`, the `llama-quantize` of the normal build, for the fixture
   checks.
-- `model_facts_olmoe.json` for the Phase 04 byte-exact case.
+- `model_facts_gptoss_mxfp4.json` for the expert index cross-check; set
+  `GPTOSS_FACTS` or pass `--facts`.
 - A model with the same tensor naming (`blk.N.ffn_{up,gate,down}_exps.weight`)
   for the slot byte compare; the dump stores a kind index, and the script maps
   it back to those four names.

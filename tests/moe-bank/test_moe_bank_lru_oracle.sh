@@ -3,6 +3,19 @@
 # No model is needed: the trace and the bank log are written here.
 set -u
 
+TIER=fast
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tier)   TIER="${2:?--tier needs a value}"; shift 2 ;;
+        --tier=*) TIER="${1#*=}"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "$TIER" != "fast" ]; then
+    echo "$(basename "$0") is a fast-tier script (got $TIER)" >&2
+    exit 2
+fi
+
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK_DIR:-${TMPDIR:-/tmp}/moe-bank-lru.$$}
 mkdir -p "$WORK" || exit 2

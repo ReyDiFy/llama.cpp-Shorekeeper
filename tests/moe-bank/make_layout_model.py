@@ -8,8 +8,6 @@
 # 8 experts and top-2 unless the optional sizes are given. Quantize the result
 # with:
 #   llama-quantize --pure in.gguf out.gguf Q4_K
-#
-# The olmoe.* keys are only for the trace harness, which reads them back.
 import os
 import sys
 
@@ -62,11 +60,6 @@ def common(w: GGUFWriter) -> None:
     w.add_layer_norm_rms_eps(1e-5)
     w.add_expert_count(N_EXPERT)
     w.add_expert_used_count(N_USED)
-    # read back by the trace harness
-    w.add_uint32("olmoe.block_count", N_LAYER)
-    w.add_uint32("olmoe.expert_count", N_EXPERT)
-    w.add_uint32("olmoe.expert_used_count", N_USED)
-    w.add_uint32("olmoe.embedding_length", N_EMBD)
     tokenizer(w)
 
 

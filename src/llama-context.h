@@ -318,6 +318,18 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    // pick the MoE bank slots from cparams.moe_bank_budget_mib, explicit moe_bank_slots wins
+    void moe_bank_apply_budget();
+
+    // refuse a MoE bank that does not fit the cgroup limit or the available memory
+    void moe_bank_preflight();
+
+    // resident weights, KV cache, compute buffers, staging and scratch, without the bank slots
+    size_t moe_bank_fixed_bytes() const;
+
+    // cgroup memory.max when set, otherwise MemAvailable, 0 if unknown
+    static size_t moe_bank_available_bytes();
+
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 

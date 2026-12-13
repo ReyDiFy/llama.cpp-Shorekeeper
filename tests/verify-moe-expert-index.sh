@@ -10,8 +10,10 @@
 
 set -u
 BIN="${1:?test binary}"
-MODEL="${2:?model gguf}"
-FACTS="${3:?facts json}"
+MODEL="${2:-${GPTOSS_MODEL:-}}"
+: "${MODEL:?pass a model gguf or set GPTOSS_MODEL}"
+FACTS="${3:-${GPTOSS_FACTS:-}}"
+: "${FACTS:?pass a facts json or set GPTOSS_FACTS}"
 HARNESS="${4:-}"
 WITH_MODEL=0
 for a in "$@"; do
@@ -57,11 +59,21 @@ run bytes-mut-offset 1 'FAIL bytes: mismatch'                    --case=bytes --
 awk 'BEGIN{done=0} /^ENTRY / && !done { $5=7; done=1 } { print }' "$WORK/facts_index.txt" > "$WORK/bad_shard_index.txt"
 run bytes-bad-shard 1 'bad of'                                   --case=bytes --index="$WORK/bad_shard_index.txt" --limit=8
 
-if [ "$(grep -c '^ENTRY ' "$WORK/facts_index.txt")" != "3072" ]; then
-    echo "FAIL facts dump: expected 3072 entries"
+EXPECTED_ENTRIES=$(python3 - "$FACTS" <<'EOF'
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+print(len(d["expert_tensors"]) * int(d["hparams"]["n_expert"]))
+EOF
+)
+if [ -z "$EXPECTED_ENTRIES" ]; then
+    echo "FAIL facts dump: cannot derive the expected entry count from $FACTS"
+    FAILS=$((FAILS+1))
+elif [ "$(grep -c '^ENTRY ' "$WORK/facts_index.txt")" != "$EXPECTED_ENTRIES" ]; then
+    echo "FAIL facts dump: expected $EXPECTED_ENTRIES entries"
     FAILS=$((FAILS+1))
 else
-    echo "ok   facts dump entry count"
+    echo "ok   facts dump entry count ($EXPECTED_ENTRIES)"
 fi
 
 # --- model load checks ---
@@ -70,8 +82,8 @@ if [ "$WITH_MODEL" = "1" ]; then
         echo "FAIL --with-model needs a harness path"
         FAILS=$((FAILS+1))
     else
-        HARNESS_SRC="${HARNESS_SRC:-/home/kuchibachisa/moe-ssd-bench/tools/olmoe_trace.cpp}"
         REPO="$(pwd)"
+        HARNESS_SRC="${HARNESS_SRC:-$REPO/tests/moe-bank/moe_bank_trace.cpp}"
         g++ -std=c++17 -O2 -Wall -Wextra -I"$REPO/include" -I"$REPO/ggml/include" \
             "$HARNESS_SRC" -o "$HARNESS" \
             "$REPO/build-release/bin/libllama.so" "$REPO/build-release/bin/libggml-base.so" \
@@ -103,7 +115,7 @@ if [ "$WITH_MODEL" = "1" ]; then
 
             # expert pages must not be faulted in at load; a populated expert mapping shows up as peak RSS
             rss=$(sed -n 's/.*LOAD maxrss_kib=\([0-9][0-9]*\).*/\1/p' "$WORK/index.out" | head -1)
-            RSS_LIMIT_KIB="${RSS_LIMIT_KIB:-1500000}"
+            RSS_LIMIT_KIB="${RSS_LIMIT_KIB:-2600000}"
             if [ -z "$rss" ]; then
                 echo "FAIL load RSS: no maxrss_kib reported"
                 FAILS=$((FAILS+1))

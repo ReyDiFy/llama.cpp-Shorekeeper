@@ -61,6 +61,7 @@ static int test_parse_mode(const char * s) {
                  name == "allow-a14-llama4" ||
                  name == "allow-a14-hdmd" ||
                  name == "no-mxfp4" ||
+                 name == "no-preflight" ||
                  name == "pretend-a12" ||
                  name == "pretend-a14-llama4" ||
                  name == "pretend-a14-hdmd") {
@@ -1019,6 +1020,22 @@ struct llama_moe_bank::impl {
         return res;
     }
 
+    size_t expert_bytes_per_slot() const {
+        size_t res = 0;
+        for (const layer & l : layers) {
+            for (const ggml_tensor * t : { l.up, l.gate, l.down, l.gate_up }) {
+                if (t != nullptr) {
+                    res += ggml_nbytes(t);
+                }
+            }
+        }
+        return n_slots > 0 ? res/n_slots : 0;
+    }
+
+    size_t staging_bytes() const {
+        return (size_t) n_workers * (largest_expert_bytes() + 2*4096);
+    }
+
     size_t largest_expert_bytes() const {
         size_t res = 0;
         for (const auto & e : model.expert_index().entries) {
@@ -1141,4 +1158,16 @@ size_t llama_moe_bank::bank_bytes() const {
 
 size_t llama_moe_bank::scratch_bytes() const {
     return pimpl->scratch_bytes();
+}
+
+size_t llama_moe_bank::expert_bytes_per_slot() const {
+    return pimpl->expert_bytes_per_slot();
+}
+
+size_t llama_moe_bank::staging_bytes() const {
+    return pimpl->staging_bytes();
+}
+
+int32_t llama_moe_bank::n_slots() const {
+    return pimpl->n_slots;
 }

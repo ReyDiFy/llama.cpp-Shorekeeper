@@ -2,7 +2,8 @@
 //
 // Unit tests for llama_moe_expert_index (find, ranges_for) and a facts cross-check
 // that rebuilds the index from GGUF tensor info and compares it with
-// facts/model_facts_olmoe.json. The facts case reads GGUF metadata only, no weights.
+// facts/model_facts_gptoss_mxfp4.json (or $GPTOSS_FACTS). The facts case reads
+// GGUF metadata only, no weights.
 //
 // Usage:
 //   test-moe-expert-index --case=unit
@@ -470,7 +471,8 @@ int main(int argc, char ** argv) {
     std::string index_path;
     std::string dump_path;
     size_t limit = 0;
-    std::string facts_path = "/home/kuchibachisa/moe-ssd-bench/facts/model_facts_olmoe.json";
+    std::string facts_path = std::getenv("GPTOSS_FACTS") ? std::getenv("GPTOSS_FACTS")
+        : "/home/kuchibachisa/moe-ssd-bench/facts/model_facts_gptoss_mxfp4.json";
     std::string mutate = "none";
 
     for (int i = 1; i < argc; ++i) {

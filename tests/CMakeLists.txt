@@ -603,4 +603,4 @@ endif()
 
 # MoE bank trace harness. It needs a model at run time, so it is built but not
 # registered as a test. The scripts in tests/moe-bank default to this binary.
-llama_build(moe-bank/olmoe_trace.cpp  LINK llama)
+llama_build(moe-bank/moe_bank_trace.cpp  LINK llama)

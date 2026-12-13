@@ -1,23 +1,21 @@
-// olmoe_trace.cpp - routing trace harness for OLMoE using the public eval callback.
+// moe_bank_trace.cpp - routing trace harness for the MoE bank using the public eval callback.
 //
 // Does not modify llama.cpp. Reads prompts from a manifest directory:
 //   <prompts>/manifest.tsv  lines: split<TAB>id<TAB>file
 // and writes a binary trace plus a text manifest.
 //
 // Usage:
-//   olmoe_trace --model M --prompts DIR --out PREFIX --mode trace [options]
-//   olmoe_trace --model M --mode dump-nodes
-//   olmoe_trace --model M --mode export-router --out PREFIX
-//   olmoe_trace --model M --prompts DIR --out PREFIX --mode logits --hook on|off
+//   moe_bank_trace --model M --prompts DIR --out PREFIX --mode trace [options]
+//   moe_bank_trace --model M --mode dump-nodes
+//   moe_bank_trace --model M --prompts DIR --out PREFIX --mode logits --hook on|off
 //
-// Trace record layout (little endian, 4400 bytes):
+// Trace record layout (little endian, record bytes = 16 + 4*n_used + 4*n_expert + 2*n_embd):
 //   u32 prompt, u32 token, u16 layer, u8 phase, u8 pad, u16 n_ubatch, u16 pad2,
-//   i32 topk[8], f32 logits[64], u16 hidden[2048] (IEEE half)
+//   i32 topk[n_used], f32 logits[n_expert], u16 hidden[n_embd] (IEEE half)
 
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
-#include "gguf.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -38,10 +36,7 @@
 #include <fcntl.h>
 #endif
 
-static const uint32_t TRACE_VERSION = 1;
-static const int MAX_EXPERT = 64;
-static const int MAX_USED   = 8;
-static const int MAX_EMBD   = 2048;
+static const uint32_t TRACE_VERSION = 2;
 
 // records the highest load progress; with on-disk experts excluded from size_data it reaches 1.0
 static float g_progress_max = -1.0f;
@@ -63,9 +58,9 @@ struct pending_t {
     bool have_topk = false;
     bool have_logits = false;
     bool have_hidden = false;
-    int32_t topk[MAX_USED];
-    float   logits[MAX_EXPERT];
-    uint16_t hidden[MAX_EMBD];
+    std::vector<int32_t>  topk;
+    std::vector<float>    logits;
+    std::vector<uint16_t> hidden;
 };
 
 struct trace_ctx {
@@ -162,6 +157,15 @@ static const void * tensor_bytes(ggml_tensor * t, std::vector<uint8_t> & tmp) {
     return tmp.data();
 }
 
+static void reset_pending(trace_ctx * c, size_t n_rows) {
+    c->pending.assign(n_rows, pending_t{});
+    for (pending_t & p : c->pending) {
+        p.topk.assign((size_t) c->n_used, 0);
+        p.logits.assign((size_t) c->n_expert, 0.0f);
+        p.hidden.assign((size_t) c->n_embd, 0);
+    }
+}
+
 static bool trace_cb(ggml_tensor * t, bool ask, void * ud) {
     trace_ctx * c = (trace_ctx *) ud;
 
@@ -225,7 +229,7 @@ static bool trace_cb(ggml_tensor * t, bool ask, void * ud) {
         for (int64_t j = 0; j < nt; ++j) {
             pending_t & p = c->pending[(row_offset + j) * c->n_layer + layer];
             for (int k = 0; k < c->n_used; ++k) {
-                std::memcpy(p.topk + k, data + j * t->nb[1] + k * t->nb[0], sizeof(int32_t));
+                std::memcpy(p.topk.data() + k, data + j * t->nb[1] + k * t->nb[0], sizeof(int32_t));
             }
             p.have_topk = true;
         }
@@ -238,7 +242,7 @@ static bool trace_cb(ggml_tensor * t, bool ask, void * ud) {
         for (int64_t j = 0; j < nt; ++j) {
             pending_t & p = c->pending[(row_offset + j) * c->n_layer + layer];
             for (int k = 0; k < c->n_expert; ++k) {
-                std::memcpy(p.logits + k, data + j * t->nb[1] + k * t->nb[0], sizeof(float));
+                std::memcpy(p.logits.data() + k, data + j * t->nb[1] + k * t->nb[0], sizeof(float));
             }
             p.have_logits = true;
         }
@@ -267,7 +271,7 @@ static void write_header(FILE * f, int n_layer, int n_expert, int n_used, int n_
     std::fwrite(magic, 1, 8, f);
     uint32_t v = TRACE_VERSION;
     uint32_t a = (uint32_t) n_layer, b = (uint32_t) n_expert, c = (uint32_t) n_used, d = (uint32_t) n_embd;
-    uint32_t rb = 4400;
+    uint32_t rb = (uint32_t) (16 + 4*n_used + 4*n_expert + 2*n_embd);
     std::fwrite(&v, 4, 1, f);
     std::fwrite(&a, 4, 1, f);
     std::fwrite(&b, 4, 1, f);
@@ -305,9 +309,9 @@ static bool flush_pending(trace_ctx * c) {
             std::fwrite(&pad,    1, 1, c->out);
             std::fwrite(&nub,    2, 1, c->out);
             std::fwrite(&pad2,   2, 1, c->out);
-            std::fwrite(p.topk,   4, c->n_used,   c->out);
-            std::fwrite(p.logits, 4, c->n_expert, c->out);
-            std::fwrite(p.hidden, 2, c->n_embd,   c->out);
+            std::fwrite(p.topk.data(),   4, c->n_used,   c->out);
+            std::fwrite(p.logits.data(), 4, c->n_expert, c->out);
+            std::fwrite(p.hidden.data(), 2, c->n_embd,   c->out);
             ++c->records;
         }
     }
@@ -342,7 +346,7 @@ static bool run_bench(trace_ctx * c, llama_batch_ext * batch, const llama_vocab 
     c->token_base = 0;
     c->expected_n = (uint32_t) n_prompt;
     c->phase = 0;
-    if (c->capture) c->pending.assign((size_t) n_prompt * c->n_layer, pending_t{});
+    if (c->capture) reset_pending(c, (size_t) n_prompt * c->n_layer);
     batch_set_tokens(batch, toks.data(), n_prompt, 0, true, false);
     if (llama_process(c->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) return false;
     if (c->capture && !flush_pending(c)) return false;
@@ -360,7 +364,7 @@ static bool run_bench(trace_ctx * c, llama_batch_ext * batch, const llama_vocab 
         c->token_base = (uint32_t) n_past;
         c->expected_n = 1;
         c->phase = 1;
-        if (c->capture) c->pending.assign((size_t) c->n_layer, pending_t{});
+        if (c->capture) reset_pending(c, (size_t) c->n_layer);
         batch_set_tokens(batch, &next, 1, n_past, true, false);
         if (llama_process(c->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) return false;
         if (c->capture && !flush_pending(c)) return false;
@@ -404,7 +408,7 @@ static bool run_prompt(trace_ctx * c, llama_batch_ext * batch, const llama_vocab
     c->token_base = 0;
     c->expected_n = (uint32_t) n_prompt;
     c->phase = 0;
-    c->pending.assign((size_t) n_prompt * c->n_layer, pending_t{});
+    reset_pending(c, (size_t) n_prompt * c->n_layer);
     batch_set_tokens(batch, toks.data(), n_prompt, 0, true, c->all_outputs);
     if (llama_process(c->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
         c->failed = true; c->err = "prefill failed"; return false;
@@ -428,7 +432,7 @@ static bool run_prompt(trace_ctx * c, llama_batch_ext * batch, const llama_vocab
         c->token_base = (uint32_t) n_past;
         c->expected_n = 1;
         c->phase = 1;
-        c->pending.assign((size_t) c->n_layer, pending_t{});
+        reset_pending(c, (size_t) c->n_layer);
         batch_set_tokens(batch, &next, 1, n_past, true, c->all_outputs);
         if (llama_process(c->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             c->failed = true; c->err = "decode failed"; return false;
@@ -470,6 +474,7 @@ static bool run_prompt(trace_ctx * c, llama_batch_ext * batch, const llama_vocab
 struct args_t {
     std::string model;
     std::string prompts;
+    std::string prompt_id;
     std::string out;
     std::string mode = "trace";
     std::string hook = "on";
@@ -492,7 +497,7 @@ struct args_t {
     int n_ctx = 256;
     int limit = 0;
     int bank_slots = 0;
-    bool any_dims = false;
+    int bank_budget_mib = 0;
 };
 
 static bool parse_args(int argc, char ** argv, args_t & a) {
@@ -504,12 +509,14 @@ static bool parse_args(int argc, char ** argv, args_t & a) {
         };
         if      (k == "--model")   a.model = need("--model");
         else if (k == "--prompts") a.prompts = need("--prompts");
+        else if (k == "--prompt-id") a.prompt_id = need("--prompt-id");
         else if (k == "--out")     a.out = need("--out");
         else if (k == "--mode")    a.mode = need("--mode");
         else if (k == "--hook")    a.hook = need("--hook");
         else if (k == "--moe-experts-ondisk") a.experts = need("--moe-experts-ondisk");
         else if (k == "--repack")             a.repack = need("--repack");
         else if (k == "--moe-bank-slots")     a.bank_slots = std::atoi(need("--moe-bank-slots"));
+        else if (k == "--moe-bank-budget-mib") a.bank_budget_mib = std::atoi(need("--moe-bank-budget-mib"));
         else if (k == "--dump-expert-index")  a.index_out = need("--dump-expert-index");
         else if (k == "--residency")          a.residency_out = need("--residency");
         else if (k == "--trace-out")          a.trace_out = need("--trace-out");
@@ -526,7 +533,6 @@ static bool parse_args(int argc, char ** argv, args_t & a) {
         else if (k == "--n-predict") a.n_predict = std::atoi(need("--n-predict"));
         else if (k == "--n-ctx") a.n_ctx = std::atoi(need("--n-ctx"));
         else if (k == "--limit") a.limit = std::atoi(need("--limit"));
-        else if (k == "--any-dims") a.any_dims = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return false; }
     }
     if (a.model.empty()) { std::fprintf(stderr, "--model required\n"); return false; }
@@ -542,7 +548,7 @@ static bool parse_args(int argc, char ** argv, args_t & a) {
     if (a.split_mode != "layer" && a.split_mode != "tensor") {
         std::fprintf(stderr, "--split-mode must be layer or tensor\n"); return false;
     }
-    if (a.mode != "dump-nodes" && a.mode != "export-router" && a.mode != "bench" &&
+    if (a.mode != "dump-nodes" && a.mode != "bench" &&
         a.mode != "index" && a.mode != "residency" && a.out.empty()) {
         std::fprintf(stderr, "--out required\n"); return false;
     }
@@ -575,87 +581,6 @@ static bool read_hparams(const llama_model * model, int & n_layer, int & n_exper
     std::snprintf(key, sizeof(key), "%s.expert_used_count", arch);
     if (!read_meta_int(model, key, n_used)) return false;
     return true;
-}
-
-static bool export_router(const args_t & a) {
-    gguf_init_params gp;
-    gp.no_alloc = true;
-    gp.ctx = nullptr;
-    gguf_context * gf = gguf_init_from_file(a.model.c_str(), gp);
-    if (!gf) { std::fprintf(stderr, "gguf_init_from_file failed\n"); return false; }
-
-    auto get_u32 = [&](const char * key, uint32_t & v) -> bool {
-        const int64_t id = gguf_find_key(gf, key);
-        if (id < 0 || gguf_get_kv_type(gf, id) != GGUF_TYPE_UINT32) return false;
-        v = gguf_get_val_u32(gf, id);
-        return true;
-    };
-    uint32_t n_layer = 0, n_expert = 0, n_embd = 0;
-    if (!get_u32("olmoe.block_count", n_layer) ||
-        !get_u32("olmoe.expert_count", n_expert) ||
-        !get_u32("olmoe.embedding_length", n_embd)) {
-        std::fprintf(stderr, "missing olmoe hparams in GGUF\n");
-        gguf_free(gf);
-        return false;
-    }
-
-    FILE * src = std::fopen(a.model.c_str(), "rb");
-    if (!src) { gguf_free(gf); return false; }
-    const std::string wr_path = a.out + ".router.bin";
-    const std::string wn_path = a.out + ".norm.bin";
-    const std::string tx_path = a.out + ".router.txt";
-    FILE * wr = std::fopen(wr_path.c_str(), "wb");
-    FILE * wn = std::fopen(wn_path.c_str(), "wb");
-    FILE * tx = std::fopen(tx_path.c_str(), "w");
-    if (!wr || !wn || !tx) {
-        std::fprintf(stderr, "cannot open router outputs\n");
-        if (wr) std::fclose(wr);
-        if (wn) std::fclose(wn);
-        if (tx) std::fclose(tx);
-        std::fclose(src);
-        gguf_free(gf);
-        return false;
-    }
-
-    const uint64_t data_off = gguf_get_data_offset(gf);
-    std::vector<uint8_t> buf;
-    bool ok = true;
-    for (uint32_t il = 0; il < n_layer && ok; ++il) {
-        char name[128];
-        auto copy = [&](const char * suffix, FILE * dst, uint32_t ne0, uint32_t ne1) -> bool {
-            std::snprintf(name, sizeof(name), "blk.%u.%s", il, suffix);
-            const int64_t id = gguf_find_tensor(gf, name);
-            if (id < 0) { std::fprintf(stderr, "missing tensor %s\n", name); return false; }
-            if (gguf_get_tensor_type(gf, id) != GGML_TYPE_F32) {
-                std::fprintf(stderr, "tensor %s is not f32\n", name);
-                return false;
-            }
-            const int64_t * ne = gguf_get_tensor_ne(gf, id);
-            if (ne[0] != (int64_t) ne0 || ne[1] != (int64_t) ne1) {
-                std::fprintf(stderr, "tensor %s dims (%lld,%lld) != (%u,%u)\n", name,
-                             (long long) ne[0], (long long) ne[1], ne0, ne1);
-                return false;
-            }
-            const size_t nbytes = (size_t) ne0 * ne1 * sizeof(float);
-            buf.resize(nbytes);
-            const uint64_t off = data_off + gguf_get_tensor_offset(gf, id);
-            if (::fseeko(src, (off_t) off, SEEK_SET) != 0) return false;
-            if (std::fread(buf.data(), 1, nbytes, src) != nbytes) return false;
-            return std::fwrite(buf.data(), 1, nbytes, dst) == nbytes;
-        };
-        ok = copy("ffn_gate_inp.weight", wr, n_embd, n_expert) &&
-             copy("ffn_norm.weight",     wn, n_embd, 1);
-    }
-
-    std::fprintf(tx, "n_layer %u\nn_expert %u\nn_embd %u\n", n_layer, n_expert, n_embd);
-    std::fprintf(tx, "router_f32_row_major [n_expert][n_embd] per layer, concatenated\n");
-    std::fprintf(tx, "norm_f32 [n_embd] per layer, concatenated\n");
-    std::fclose(wr);
-    std::fclose(wn);
-    std::fclose(tx);
-    std::fclose(src);
-    gguf_free(gf);
-    return ok;
 }
 
 static bool dump_expert_index(const llama_model * model, const std::string & path) {
@@ -828,18 +753,20 @@ int main(int argc, char ** argv) {
     args_t a;
     if (!parse_args(argc, argv, a)) return 2;
 
-    if (a.mode == "export-router") {
-        const bool ok = export_router(a);
-        std::printf("export-router %s\n", ok ? "OK" : "FAIL");
-        return ok ? 0 : 1;
-    }
-
     std::vector<prompt_t> prompts;
     std::string err;
     if (a.mode == "trace" || a.mode == "logits" || a.mode == "bench") {
         if (!load_manifest(a.prompts, prompts, err)) {
             std::fprintf(stderr, "%s\n", err.c_str());
             return 1;
+        }
+        if (!a.prompt_id.empty()) {
+            prompts.erase(std::remove_if(prompts.begin(), prompts.end(),
+                    [&](const prompt_t & p) { return p.id != a.prompt_id; }), prompts.end());
+            if (prompts.empty()) {
+                std::fprintf(stderr, "no prompt with id '%s' in %s\n", a.prompt_id.c_str(), a.prompts.c_str());
+                return 1;
+            }
         }
         if (a.limit > 0 && (int) prompts.size() > a.limit) prompts.resize((size_t) a.limit);
     } else {
@@ -948,6 +875,7 @@ int main(int argc, char ** argv) {
         cp.n_threads = a.threads;
         cp.n_threads_batch = a.threads;
         cp.moe_bank_slots = a.bank_slots;
+        cp.moe_bank_budget_mib = a.bank_budget_mib;
         cp.no_perf = false;
         cp.cb_eval = trace_cb;
         cp.cb_eval_user_data = &c;
@@ -964,14 +892,6 @@ int main(int argc, char ** argv) {
         llama_model_free(model);
         llama_backend_free();
         return 0;
-    }
-
-    if (!a.any_dims && (n_expert != MAX_EXPERT || n_used != MAX_USED || n_embd != MAX_EMBD)) {
-        std::fprintf(stderr, "unexpected model dims: n_expert=%d n_used=%d n_embd=%d\n",
-                     n_expert, n_used, n_embd);
-        llama_model_free(model);
-        llama_backend_free();
-        return 1;
     }
 
     if (a.mode == "bench") {
@@ -991,6 +911,7 @@ int main(int argc, char ** argv) {
         cp.n_threads = a.threads;
         cp.n_threads_batch = a.threads;
         cp.moe_bank_slots = a.bank_slots;
+        cp.moe_bank_budget_mib = a.bank_budget_mib;
         cp.cb_eval = c.hook_on ? trace_cb : nullptr;
         cp.cb_eval_user_data = &c;
         c.ctx = llama_init_from_model(model, cp);
@@ -1075,6 +996,7 @@ int main(int argc, char ** argv) {
     cp.n_threads = a.threads;
     cp.n_threads_batch = a.threads;
     cp.moe_bank_slots = a.bank_slots;
+    cp.moe_bank_budget_mib = a.bank_budget_mib;
     cp.no_perf = false;
     cp.cb_eval = c.hook_on ? trace_cb : nullptr;
     cp.cb_eval_user_data = &c;
