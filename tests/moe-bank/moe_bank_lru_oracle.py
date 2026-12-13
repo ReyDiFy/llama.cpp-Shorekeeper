@@ -3,6 +3,7 @@
 
 Usage:
   moe_bank_lru_oracle.py <trace-file> <bank-log> <n-expert> <n-layer> <n-slots>
+                         [--skip-prefill-decode]
 
 The trace is an MOETR01 dump from olmoe_trace. The log must contain the bank
 line "MoE bank: N hits, N misses, N evictions". The replay implements the rule
@@ -13,10 +14,22 @@ from the Phase 07 design, not the C++ code:
   - a miss takes the first never-used slot, else the least recently used slot
     that holds no expert of the current token
   - an eviction invalidates the old expert's slot mapping
+
+A prefill fill touches the bank only when its layer gets one token, because
+build_layer() sets prefill = n_tokens > 1 and n_tokens == 1 selects the
+per-layer bank. In a prefill batch that is the last layer, which is cropped to
+the output token, so the trace shows it as a layer with a single row. The
+replay derives those accesses from the trace: for each prompt, every phase 0
+layer with exactly one row is a bank access, applied before that prompt's
+decode tokens. One ubatch per prompt is assumed; olmoe_trace rejects splits.
+
+--skip-prefill-decode is the mutation for the test: it must make the replay
+disagree with the bank counters.
 """
 import re
 import struct
 import sys
+from collections import Counter
 
 import numpy as np
 
@@ -96,7 +109,24 @@ class Bank:
             self.misses += 1
 
 
-def main(path, log, n_expert, n_layer, n_slots):
+def prefill_bank_accesses(a):
+    """Return {prompt: [(layer, topk), ...]} for prefill fills that used the bank.
+
+    A layer whose prefill group holds one row ran with n_tokens == 1, so
+    build_layer() chose the per-layer LRU bank instead of the scratch set.
+    That covers the cropped last layer of a prefill batch and a one-token
+    prompt. Trace order is layer order, which is also fill order.
+    """
+    pre = a[a["phase"] == 0]
+    out = {}
+    for prompt in sorted(set(int(x) for x in pre["prompt"])):
+        rows = pre[pre["prompt"] == prompt]
+        n_rows = Counter(int(r["layer"]) for r in rows)
+        out[prompt] = [(int(r["layer"]), r["topk"]) for r in rows if n_rows[int(r["layer"])] == 1]
+    return out
+
+
+def main(path, log, n_expert, n_layer, n_slots, skip_prefill_decode=False):
     a, hdr_layer, hdr_expert, hdr_used, hdr_embd = read_trace(path)
     if (hdr_layer, hdr_expert) != (n_layer, n_expert):
         sys.exit("trace header has %d layers and %d experts, wanted %d and %d"
@@ -104,7 +134,18 @@ def main(path, log, n_expert, n_layer, n_slots):
     dec = a[(a["phase"] == 1)]
     tokens = sorted(set((int(r["prompt"]), int(r["token"])) for r in dec))
     banks = [Bank(n_expert, n_slots) for _ in range(n_layer)]
+    prefill_accesses = prefill_bank_accesses(a)
+    n_prefill_access = 0
+    applied = set()
     for (prompt, token) in tokens:
+        if prompt not in applied:
+            applied.add(prompt)
+            if not skip_prefill_decode:
+                for lay, topk in prefill_accesses.get(prompt, ()):
+                    banks[lay].access_token(topk)
+                    if banks[lay].error:
+                        sys.exit("replay prefill: %s" % banks[lay].error)
+                    n_prefill_access += 1
         rows = dec[(dec["prompt"] == prompt) & (dec["token"] == token)]
         seen = set()
         for r in rows:
@@ -125,6 +166,8 @@ def main(path, log, n_expert, n_layer, n_slots):
     if m is None:
         sys.exit("no bank counter line in %s" % log)
     got = tuple(int(x) for x in m.groups())
+    print("prefill bank accesses=%d%s" % (n_prefill_access,
+          " (skipped by mutation)" if skip_prefill_decode else ""))
     print("replay hits=%d misses=%d evictions=%d" % (hits, misses, evictions))
     print("bank   hits=%d misses=%d evictions=%d" % got)
     ok = got == (hits, misses, evictions)
@@ -133,6 +176,7 @@ def main(path, log, n_expert, n_layer, n_slots):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 6:
+    if len(sys.argv) not in (6, 7) or (len(sys.argv) == 7 and sys.argv[6] != "--skip-prefill-decode"):
         sys.exit(__doc__)
-    main(sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
+    main(sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]),
+         skip_prefill_decode=len(sys.argv) == 7)

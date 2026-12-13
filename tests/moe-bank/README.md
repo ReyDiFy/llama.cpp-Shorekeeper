@@ -16,6 +16,9 @@ Seven checks for `llama_context_params::moe_bank_slots`:
   mutation is refused with its own message.
 - `moe_bank_lru_oracle.py`: replays a recorded top-k through the documented
   per-layer LRU rule and compares the counters with the bank log.
+- `test_moe_bank_lru_oracle.sh`: synthetic-trace test for the prefill rule in
+  the replay. No model needed; the `--skip-prefill-decode` mutation must make
+  the replay disagree with the bank.
 - `moe_bank_slot_bytes.py`: compares every dumped resident slot with the expert
   bytes at the tensor offsets in the GGUF file.
 
@@ -31,20 +34,20 @@ cmake --build build-release --target llama -j
 The fault injection points are compiled out unless the option is on:
 
 ```sh
-cmake -S . -B build-banktest -DCMAKE_BUILD_TYPE=Release -DLLAMA_MOE_BANK_TESTING=ON
-cmake --build build-banktest --target llama -j
+cmake -S . -B build-banktest -DCMAKE_BUILD_TYPE=Release -DLLAMA_MOE_BANK_TESTING=ON -DLLAMA_BUILD_TESTS=ON
+cmake --build build-banktest --target llama olmoe_trace -j
 ```
 
-`verify_moe_bank.sh` also needs two `olmoe_trace` binaries, one linked against
-each build. The harness source is outside this repository; see the note below.
+Both builds carry the `olmoe_trace` target from `tests/moe-bank/olmoe_trace.cpp`.
+The scripts default to `build-release/bin/olmoe_trace` and
+`build-banktest/bin/olmoe_trace` and accept `TRACE_BIN` and `TRACE_TEST_BIN` as
+overrides.
 
 ## Run
 
 ```sh
 MODEL_GGUF=/path/to/moe.gguf \
 PROMPTS_DIR=/path/to/prompts \
-TRACE_BIN=/path/to/olmoe_trace \
-TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
 bash tests/moe-bank/verify_moe_bank.sh
 ```
 
@@ -55,8 +58,6 @@ Layout check:
 
 ```sh
 WORK_DIR=/path/on/odirect/fs \
-TRACE_BIN=/path/to/olmoe_trace \
-TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
 QUANTIZE_BIN=build-release/bin/llama-quantize \
 bash tests/moe-bank/verify_moe_bank_layouts.sh
 ```
@@ -72,8 +73,6 @@ MXFP4 check:
 
 ```sh
 WORK_DIR=/path/on/odirect/fs \
-TRACE_BIN=/path/to/olmoe_trace \
-TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
 QUANTIZE_BIN=build-release/bin/llama-quantize \
 bash tests/moe-bank/verify_moe_bank_mxfp4.sh
 ```
@@ -87,7 +86,6 @@ Staging size check:
 
 ```sh
 WORK_DIR=/path/on/odirect/fs \
-TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
 QUANTIZE_BIN=build-release/bin/llama-quantize \
 bash tests/moe-bank/verify_moe_bank_staging.sh
 ```
@@ -100,8 +98,6 @@ Init refusal check:
 
 ```sh
 WORK_DIR=/path/on/odirect/fs \
-TRACE_BIN=/path/to/olmoe_trace \
-TRACE_TEST_BIN=/path/to/olmoe_trace_banktest \
 QUANTIZE_BIN=build-release/bin/llama-quantize \
 bash tests/moe-bank/verify_moe_bank_init.sh
 ```
@@ -130,11 +126,10 @@ exit normally.
 
 ## Outside this repository
 
-- `olmoe_trace.cpp`, the benchmark and trace harness. It sets
-  `moe_bank_slots`, `moe_experts_ondisk` and `use_extra_bufts`, and writes the
-  logits and trace files the scripts read. Without it the scripts cannot run.
 - A q4_K/q6_K MoE GGUF and a prompt directory. The tests were run on
   OLMoE-1B-7B-0924 Q4_K_M with 16 layers and 64 experts.
+- `QUANTIZE_BIN`, the `llama-quantize` of the normal build, for the fixture
+  checks.
 - `model_facts_olmoe.json` for the Phase 04 byte-exact case.
 - A model with the same tensor naming (`blk.N.ffn_{up,gate,down}_exps.weight`)
   for the slot byte compare; the dump stores a kind index, and the script maps

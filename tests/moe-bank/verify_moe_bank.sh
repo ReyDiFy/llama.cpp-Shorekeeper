@@ -8,19 +8,29 @@
 # Required environment:
 #   MODEL_GGUF      path to a q4_K/q6_K MoE GGUF that works with olmoe_trace
 #   PROMPTS_DIR     prompt directory for olmoe_trace
-#   TRACE_BIN       olmoe_trace linked against the normal llama build
-#   TRACE_TEST_BIN  olmoe_trace linked against the LLAMA_MOE_BANK_TESTING build
 # Optional:
+#   TRACE_BIN       olmoe_trace against the normal build
+#                   (default: $BUILD_DIR/bin/olmoe_trace)
+#   TRACE_TEST_BIN  olmoe_trace against the LLAMA_MOE_BANK_TESTING build
+#                   (default: $TEST_BUILD_DIR/bin/olmoe_trace)
+#   BUILD_DIR       normal build (default: $REPO_DIR/build-release)
+#   TEST_BUILD_DIR  test build (default: $REPO_DIR/build-banktest)
+#   REPO_DIR        llama.cpp checkout (default: two levels above this script)
 #   WORK_DIR        output directory (default: $TMPDIR/moe-bank.$$)
 #   SLOTS           bank slots per layer (default: 8)
 #
 # Exit 0 only if every injected fault is detected.
 set -u
 
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+BUILD_DIR="${BUILD_DIR:-$REPO_DIR/build-release}"
+TEST_BUILD_DIR="${TEST_BUILD_DIR:-$REPO_DIR/build-banktest}"
 : "${MODEL_GGUF:?set MODEL_GGUF to a MoE GGUF}"
 : "${PROMPTS_DIR:?set PROMPTS_DIR to the prompt directory}"
-: "${TRACE_BIN:?set TRACE_BIN to olmoe_trace built without test hooks}"
-: "${TRACE_TEST_BIN:?set TRACE_TEST_BIN to olmoe_trace built with LLAMA_MOE_BANK_TESTING}"
+TRACE_BIN="${TRACE_BIN:-$BUILD_DIR/bin/olmoe_trace}"
+TRACE_TEST_BIN="${TRACE_TEST_BIN:-$TEST_BUILD_DIR/bin/olmoe_trace}"
+[ -x "$TRACE_BIN" ] || { echo "TRACE_BIN is not executable: $TRACE_BIN (build the olmoe_trace target)"; exit 2; }
+[ -x "$TRACE_TEST_BIN" ] || { echo "TRACE_TEST_BIN is not executable: $TRACE_TEST_BIN (build the olmoe_trace target)"; exit 2; }
 SLOTS="${SLOTS:-8}"
 T="${WORK_DIR:-${TMPDIR:-/tmp}/moe-bank.$$}"
 mkdir -p "$T"

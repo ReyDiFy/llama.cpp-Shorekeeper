@@ -9,24 +9,32 @@
 # from the accepted table; the init must then refuse the file.
 #
 # Required environment:
-#   TRACE_BIN       olmoe_trace linked against the normal build
-#   TRACE_TEST_BIN  olmoe_trace linked against the LLAMA_MOE_BANK_TESTING build
 #   QUANTIZE_BIN    llama-quantize of the normal build
 #   WORK_DIR        output directory on a filesystem that supports O_DIRECT
 #                   (/tmp is usually tmpfs and fails at bank open)
 # Optional:
+#   TRACE_BIN       olmoe_trace against the normal build
+#                   (default: $BUILD_DIR/bin/olmoe_trace)
+#   TRACE_TEST_BIN  olmoe_trace against the LLAMA_MOE_BANK_TESTING build
+#                   (default: $TEST_BUILD_DIR/bin/olmoe_trace)
+#   BUILD_DIR       normal build (default: $REPO_DIR/build-release)
+#   TEST_BUILD_DIR  test build (default: $REPO_DIR/build-banktest)
 #   PYTHON          python with gguf-py importable (default: python3)
 #   REPO_DIR        llama.cpp checkout (default: two levels above this script)
 #
 # Exit 0 only if every MXFP4 check passes.
 set -u
 
-: "${TRACE_BIN:?set TRACE_BIN to olmoe_trace built without test hooks}"
-: "${TRACE_TEST_BIN:?set TRACE_TEST_BIN to olmoe_trace built with LLAMA_MOE_BANK_TESTING}"
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+BUILD_DIR="${BUILD_DIR:-$REPO_DIR/build-release}"
+TEST_BUILD_DIR="${TEST_BUILD_DIR:-$REPO_DIR/build-banktest}"
+TRACE_BIN="${TRACE_BIN:-$BUILD_DIR/bin/olmoe_trace}"
+TRACE_TEST_BIN="${TRACE_TEST_BIN:-$TEST_BUILD_DIR/bin/olmoe_trace}"
+[ -x "$TRACE_BIN" ] || { echo "TRACE_BIN is not executable: $TRACE_BIN (build the olmoe_trace target)"; exit 2; }
+[ -x "$TRACE_TEST_BIN" ] || { echo "TRACE_TEST_BIN is not executable: $TRACE_TEST_BIN (build the olmoe_trace target)"; exit 2; }
 : "${QUANTIZE_BIN:?set QUANTIZE_BIN to llama-quantize}"
 : "${WORK_DIR:?set WORK_DIR to a directory on a filesystem with O_DIRECT}"
 PYTHON="${PYTHON:-python3}"
-REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 
 mkdir -p "$WORK_DIR/prompts"
 printf 'test\tp0\tp0.txt\n' > "$WORK_DIR/prompts/manifest.tsv"

@@ -600,3 +600,7 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# MoE bank trace harness. It needs a model at run time, so it is built but not
+# registered as a test. The scripts in tests/moe-bank default to this binary.
+llama_build(moe-bank/olmoe_trace.cpp  LINK llama)
