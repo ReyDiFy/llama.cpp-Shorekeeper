@@ -3,8 +3,8 @@
 #
 # Source this file after setting GPTOSS_MODEL, PROMPTS_DIR, TRACE_BIN and
 # REFS_DIR. The cache is keyed by the model SHA-256, the prompt id, the prompt
-# and generation token counts, and the repack setting. A missing entry is
-# computed once with the harness, then reused byte for byte.
+# file SHA-256, the prompt and generation token counts, and the repack setting.
+# A missing entry is computed once with the harness, then reused byte for byte.
 #
 #   ref_model_sha
 #   ref_ensure <prompt-id> <max-prompt-tokens> <n-predict> <repack on|off> <out-prefix>
@@ -34,15 +34,30 @@ ref_model_sha() {
     printf '%s\n' "$sha"
 }
 
+ref_prompt_file() { # prompt-id -> prompt file path
+    local f
+    f=$(awk -F'\t' -v id="$1" '$2 == id { print $3; exit }' "$PROMPTS_DIR/manifest.tsv") || return 1
+    [ -n "$f" ] || { echo "ref: no manifest entry for prompt $1" >&2; return 1; }
+    case "$f" in
+        /*) ;;
+        *) f="$PROMPTS_DIR/$f" ;;
+    esac
+    [ -f "$f" ] || { echo "ref: prompt file missing: $f" >&2; return 1; }
+    printf '%s\n' "$f"
+}
+
 ref_key() { # prompt-id, max-prompt-tokens, n-predict, repack
-    printf 'p%s_t%s_g%s_repack-%s' "$1" "$2" "$3" "$4"
+    local file psha
+    file=$(ref_prompt_file "$1") || return 1
+    psha=$(sha256sum "$file" | cut -d' ' -f1) || return 1
+    printf 'p%s_sha%s_t%s_g%s_repack-%s' "$1" "$psha" "$2" "$3" "$4"
 }
 
 ref_ensure() { # prompt-id, max-prompt-tokens, n-predict, repack, out-prefix
     local id=$1 max_tokens=$2 n_predict=$3 repack=$4 out=$5
     local sha key cache tmp log
     sha=$(ref_model_sha) || return 1
-    key=$(ref_key "$id" "$max_tokens" "$n_predict" "$repack")
+    key=$(ref_key "$id" "$max_tokens" "$n_predict" "$repack") || return 1
     cache="$REFS_DIR/$sha/$key.bin"
     if [ -s "$cache" ]; then
         cp "$cache" "$out.final.bin" || return 1

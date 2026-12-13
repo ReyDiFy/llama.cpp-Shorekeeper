@@ -6,8 +6,8 @@
 #
 # Fast runs only synthetic fixtures and needs QUANTIZE_BIN and WORK_DIR on a
 # filesystem with O_DIRECT. Slow runs the real gpt-oss-20b MXFP4 oracle against
-# the cached flag-off references, the timings and the sanitizer build; see
-# verify_moe_bank_slow.sh for the environment.
+# the cached flag-off references, the timings, the Phase 06 expert index and the
+# sanitizer build; see verify_moe_bank_slow.sh for the environment.
 set -u
 
 if [ "${1:-}" != "--tier" ] || [ -z "${2:-}" ]; then

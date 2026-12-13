@@ -2180,6 +2180,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        // the expert index and the on-disk flag are metadata, a probe model without
+        // tensor data still needs them to create a matching context
+        pimpl->expert_index = std::move(ml.expert_index);
+        pimpl->moe_experts_ondisk = params.moe_experts_ondisk;
         return true;
     }
 

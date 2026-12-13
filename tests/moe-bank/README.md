@@ -6,7 +6,7 @@ Two tiers:
 
 - `--tier fast`: synthetic fixtures only, no real model needed.
 - `--tier slow`: the real gpt-oss-20b MXFP4 oracle on t01/t02/t03 against cached
-  flag-off logits, plus timings and sanitizer runs.
+  flag-off logits, plus timings, the Phase 06 expert index and sanitizer runs.
 
 Use the dispatcher or a single script:
 
@@ -55,13 +55,21 @@ GPTOSS_MODEL=... PROMPTS_DIR=... SANITIZER_TRACE_BIN=build-sanitize/bin/moe_bank
 `verify_moe_bank_slow.sh` needs `GPTOSS_MODEL` and `PROMPTS_DIR`. For each of
 `t01`, `t02`, `t03` it reuses a cached flag-off reference of the logits and
 requires the bank logits to match it byte for byte. Timings are measured every
-run and are not cached. It also runs S=4 and S=8 explicitly (both must accept),
-checks that a 5120 MiB budget selects 8 slots per layer, and that 3584 MiB is
-refused. The `no-preflight` test mutation removes that refusal.
+run and are not cached. It also runs S=4 and S=8 explicitly (both must accept)
+and checks the budget field: 4096 MiB selects 4 slots per layer, 5120 MiB
+selects 7, 5376 MiB selects 8, and 3584 MiB is refused. All budget checks keep
+a safety margin of 250 MiB or 5% of the cap, whichever is larger. The
+`no-preflight` test mutation removes that refusal. It also runs the Phase 06
+expert-index test (`tests/verify-moe-expert-index.sh`) against the real model
+and the facts file.
 
 The cache lives in `~/moe-ssd-bench/refs/` and is keyed by the model SHA-256,
-the prompt id, the token counts and the repack setting. A missing entry is
-computed once. See `ref_cache.sh`.
+the prompt id, the prompt file SHA-256, the token counts and the repack
+setting. A missing entry is computed once. See `ref_cache.sh`.
+
+The preflight reads `/proc/self/cgroup` and uses the smallest numeric
+`memory.max` of the process cgroup and its ancestors; it falls back to
+`MemAvailable` only when none of them is numeric.
 
 ## Builds
 

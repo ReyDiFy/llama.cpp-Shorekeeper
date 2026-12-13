@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Slow tier: real gpt-oss-20b MXFP4 oracle, cached flag-off logits, timing and
-# sanitizer runs.
+# Slow tier: real gpt-oss-20b MXFP4 oracle, cached flag-off logits, timing,
+# Phase 06 expert index and sanitizer runs.
 #
 # The flag-off logits of t01, t02 and t03 are cached under $REFS_DIR, keyed by
-# the model SHA-256, the prompt id, the token counts and the repack setting. A
-# missing reference is computed once and reused byte for byte. Timings are
-# always measured and never cached.
+# the model SHA-256, the prompt id, the prompt file SHA-256, the token counts
+# and the repack setting. A missing reference is computed once and reused byte
+# for byte. Timings are always measured and never cached.
 #
 # Required environment:
 #   GPTOSS_MODEL    gpt-oss-20b-MXFP4.gguf
@@ -16,6 +16,10 @@
 #   TRACE_TEST_BIN  moe_bank_trace against the LLAMA_MOE_BANK_TESTING build
 #                   (default: $TEST_BUILD_DIR/bin/moe_bank_trace)
 #   SANITIZER_TRACE_BIN  moe_bank_trace against an ASan/UBSan build
+#   EXPERT_INDEX_BIN     test-moe-expert-index of the normal build
+#                        (default: $BUILD_DIR/bin/test-moe-expert-index)
+#   GPTOSS_FACTS         facts json used by the Phase 06 checks
+#                        (default: ~/moe-ssd-bench/facts/model_facts_gptoss_mxfp4.json)
 #   REFS_DIR        reference cache (default: ~/moe-ssd-bench/refs)
 #   BUILD_DIR       normal build (default: $REPO_DIR/build-release)
 #   TEST_BUILD_DIR  test build (default: $REPO_DIR/build-banktest)
@@ -24,7 +28,8 @@
 #   SLOTS           bank slots per layer (default: 4)
 #   PROMPT_IDS      prompts to check (default: "t01 t02 t03")
 #
-# --sanitizer runs the oracle against SANITIZER_TRACE_BIN and skips the timings.
+# --sanitizer runs the oracle against SANITIZER_TRACE_BIN and skips the timings
+# and the Phase 06 checks.
 # Exit 0 only if every check passes.
 set -u
 
@@ -107,17 +112,19 @@ if [ "$SANITIZER" != "1" ]; then
     done
 fi
 
-# budget: the field picks the largest slots that fit and refuses a too small cap
+# budget: the field picks the largest slots that fit after the safety margin,
+# and refuses a cap that cannot hold the minimum
 budget_case() { # name budget expect slots
     local name=$1 budget=$2 expect=$3 slots=$4
     "$TRACE_BIN" "${COMMON[@]}" --prompt-id t01 --moe-experts-ondisk on \
         --moe-bank-slots 0 --moe-bank-budget-mib "$budget" --out "$W/$name" > "$W/$name.log" 2>&1
     local rc=$?
     if [ "$expect" = refuse ]; then
-        if [ "$rc" -ne 0 ] && grep -q "budget cannot hold the minimum" "$W/$name.log"; then
-            pass "$name: ${budget} MiB is refused"
+        if [ "$rc" -ne 0 ] && grep -q "budget cannot hold the minimum" "$W/$name.log" && \
+                grep -q "safety margin" "$W/$name.log"; then
+            pass "$name: ${budget} MiB is refused and the message shows the margin"
         else
-            fail "$name: ${budget} MiB should be refused (exit=$rc)"
+            fail "$name: ${budget} MiB should be refused with the margin (exit=$rc)"
         fi
     elif [ "$rc" -ne 0 ]; then
         fail "$name: ${budget} MiB failed with exit=$rc"
@@ -142,8 +149,30 @@ accept_case() { # name slots
 # 4096 MiB with S=4 and 5120 MiB with S=8 must accept
 accept_case slots-4 4
 accept_case slots-8 8
-budget_case budget-5120 5120 accept 8
+budget_case budget-4096 4096 accept 4
+budget_case budget-5120 5120 accept 7
+budget_case budget-5376 5376 accept 8
 budget_case budget-3584 3584 refuse 0
+
+# phase 06: expert index and metadata-only expert loading on the real model
+if [ "$SANITIZER" != "1" ]; then
+    EXPERT_INDEX_BIN="${EXPERT_INDEX_BIN:-$BUILD_DIR/bin/test-moe-expert-index}"
+    FACTS="${GPTOSS_FACTS:-$HOME/moe-ssd-bench/facts/model_facts_gptoss_mxfp4.json}"
+    if [ ! -x "$EXPERT_INDEX_BIN" ]; then
+        fail "phase 06: test binary not found: $EXPERT_INDEX_BIN"
+    elif [ ! -s "$FACTS" ]; then
+        fail "phase 06: facts not found: $FACTS"
+    else
+        LOG="$W/phase06.log" PROMPTS="$PROMPTS_DIR" BUILD_DIR="$BUILD_DIR" \
+            bash "$REPO_DIR/tests/verify-moe-expert-index.sh" \
+                "$EXPERT_INDEX_BIN" "$GPTOSS_MODEL" "$FACTS" "$W/moe_bank_trace" --with-model
+        if [ "$?" -eq 0 ]; then
+            pass "phase 06: expert index matches the facts and the load checks pass"
+        else
+            fail "phase 06: see $W/phase06.log"
+        fi
+    fi
+fi
 
 if [ "$SANITIZER" != "1" ]; then
     # the preflight mutation must remove the refusal at 3584 MiB

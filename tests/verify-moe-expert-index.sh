@@ -9,6 +9,7 @@
 # Exit 0 only if every expected check holds.
 
 set -u
+REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 BIN="${1:?test binary}"
 MODEL="${2:-${GPTOSS_MODEL:-}}"
 : "${MODEL:?pass a model gguf or set GPTOSS_MODEL}"
@@ -26,11 +27,15 @@ LOG="${LOG:-verify-moe-expert-index.log}"
 : > "$LOG"
 FAILS=0
 
-BUILD_DIR="${BUILD_DIR:-build-release}"
+BUILD_DIR="${BUILD_DIR:-$REPO/build-release}"
+case "$BUILD_DIR" in
+    /*) ;;
+    *) BUILD_DIR="$REPO/$BUILD_DIR" ;;
+esac
 if [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
     cmake --build "$BUILD_DIR" --target test-moe-expert-index -j"$(nproc)" >> "$LOG" 2>&1
     { echo "### build"; grep -m1 'CMAKE_BUILD_TYPE:' "$BUILD_DIR/CMakeCache.txt"; \
-      ls -l --time-style=full-iso tests/test-moe-expert-index.cpp "$BIN" 2>/dev/null; echo; } >> "$LOG"
+      ls -l --time-style=full-iso "$REPO/tests/test-moe-expert-index.cpp" "$BIN" 2>/dev/null; echo; } >> "$LOG"
 fi
 
 run() { # name expected_exit regex args...
@@ -82,13 +87,12 @@ if [ "$WITH_MODEL" = "1" ]; then
         echo "FAIL --with-model needs a harness path"
         FAILS=$((FAILS+1))
     else
-        REPO="$(pwd)"
         HARNESS_SRC="${HARNESS_SRC:-$REPO/tests/moe-bank/moe_bank_trace.cpp}"
         g++ -std=c++17 -O2 -Wall -Wextra -I"$REPO/include" -I"$REPO/ggml/include" \
             "$HARNESS_SRC" -o "$HARNESS" \
-            "$REPO/build-release/bin/libllama.so" "$REPO/build-release/bin/libggml-base.so" \
-            "$REPO/build-release/bin/libggml-cpu.so" "$REPO/build-release/bin/libggml.so" \
-            -Wl,-rpath,"$REPO/build-release/bin" >> "$LOG" 2>&1
+            "$BUILD_DIR/bin/libllama.so" "$BUILD_DIR/bin/libggml-base.so" \
+            "$BUILD_DIR/bin/libggml-cpu.so" "$BUILD_DIR/bin/libggml.so" \
+            -Wl,-rpath,"$BUILD_DIR/bin" >> "$LOG" 2>&1
         { echo "### harness build exit=$?"; ls -l --time-style=full-iso "$HARNESS_SRC" "$HARNESS"; echo; } >> "$LOG"
         # loader index must equal the facts-derived index entry for entry
         "$HARNESS" --model "$MODEL" --mode index --moe-experts-ondisk on \

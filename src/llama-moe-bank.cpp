@@ -1073,14 +1073,18 @@ llama_moe_bank_layer llama_moe_bank::build_layer(
         l.src_gate_up != gate_up_exps) {
         return res;
     }
-    if (selected_experts == nullptr || n_tokens < 1) {
-        throw std::runtime_error("the MoE bank needs the selected experts of the layer");
+    if (selected_experts == nullptr) {
+        throw std::runtime_error(format("the MoE bank needs the selected experts of layer %d", il));
     }
     if (selected_experts->type != GGML_TYPE_I32) {
         throw std::runtime_error("the MoE bank needs I32 expert ids");
     }
 
-    pimpl->targets.push_back({ il, n_tokens, n_tokens > 1, selected_experts, false });
+    // the last layer is cropped to the output tokens, so a ubatch without outputs
+    // keeps zero tokens here; the expert matmuls are empty and need no fill
+    if (n_tokens > 0) {
+        pimpl->targets.push_back({ il, n_tokens, n_tokens > 1, selected_experts, false });
+    }
 
     ggml_tensor * ids = selected_experts;
     if (!ggml_is_contiguous(ids)) {

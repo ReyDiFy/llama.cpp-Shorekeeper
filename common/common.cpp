@@ -1241,6 +1241,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         return;
     }
 
+    // fit counts the expert weights as resident and cannot reduce them; on disk they are not
+    // resident and GPU offload is refused, so leave the context size to the user and the bank preflight
+    if (mparams.moe_experts_ondisk) {
+        COM_TRC("%s", "skipping fit, the expert weights are kept on disk (--moe-experts-ondisk)\n");
+        return;
+    }
+
     COM_TRC("%s", "fitting params to device memory ...\n");
     COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
@@ -1724,6 +1731,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    mparams.moe_experts_ondisk          = params.moe_experts_ondisk;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;
@@ -1780,6 +1788,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_bank_slots      = params.moe_bank_slots;
+    cparams.moe_bank_budget_mib = params.moe_bank_budget_mib;
 
     return cparams;
 }

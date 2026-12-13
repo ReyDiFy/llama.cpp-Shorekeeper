@@ -2782,6 +2782,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-experts-ondisk"}, {"--no-moe-experts-ondisk"},
+        "keep the routed MoE expert weights in the model files and stream them into a host bank during decode, instead of mapping them (CPU only; currently supported for gpt-oss)",
+        [](common_params & params, bool value) {
+            params.moe_experts_ondisk = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_EXPERTS_ONDISK"));
+    add_opt(common_arg(
+        {"--moe-bank-slots"}, "N",
+        "number of expert slots per layer kept in host memory for the on-disk MoE bank (default: 0, disabled; requires --moe-experts-ondisk)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_bank_slots = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_BANK_SLOTS"));
+    add_opt(common_arg(
+        {"--moe-bank-budget-mib"}, "N",
+        "host memory budget in MiB for the on-disk MoE bank; the largest slot count that fits is selected (default: 0, disabled; ignored when --moe-bank-slots is set)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_bank_budget_mib = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_BANK_BUDGET_MIB"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

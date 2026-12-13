@@ -649,9 +649,10 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
-        if (cparams.moe_bank_slots > 0) {
+        // the model probe used by --fit has no tensor data, it only measures compute buffers
+        if (!model.no_alloc() && cparams.moe_bank_slots > 0) {
             moe_bank = std::make_unique<llama_moe_bank>(model, cparams.moe_bank_slots);
-        } else if (cparams.moe_bank_budget_mib > 0) {
+        } else if (!model.no_alloc() && cparams.moe_bank_budget_mib > 0) {
             // start from the minimum and let the budget pick the final count after the sizes are known
             moe_bank = std::make_unique<llama_moe_bank>(model, (int32_t) model.hparams.n_expert_used_max());
         }
@@ -1017,25 +1018,88 @@ size_t llama_context::moe_bank_fixed_bytes() const {
     return res;
 }
 
-size_t llama_context::moe_bank_available_bytes() {
+// read a numeric memory.max, false when the file is missing or holds "max"
+static bool moe_bank_read_limit(const std::string & path, size_t & out) {
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        return false;
+    }
     char buf[128];
+    const bool got = std::fgets(buf, sizeof(buf), f) != nullptr;
+    std::fclose(f);
+    if (!got || std::strncmp(buf, "max", 3) == 0) {
+        return false;
+    }
+    char * end = nullptr;
+    const unsigned long long v = std::strtoull(buf, &end, 10);
+    if (end == buf || v == 0) {
+        return false;
+    }
+    out = (size_t) v;
+    return true;
+}
 
-    // cgroup v2 limit, when the file holds a number instead of "max"
-    FILE * f = std::fopen("/sys/fs/cgroup/memory.max", "rb");
-    if (f) {
-        const bool got = std::fgets(buf, sizeof(buf), f) != nullptr;
-        std::fclose(f);
-        if (got && std::strncmp(buf, "max", 3) != 0) {
-            char * end = nullptr;
-            const unsigned long long v = std::strtoull(buf, &end, 10);
-            if (end != buf && v > 0) {
-                return (size_t) v;
+// smallest numeric limit of the process cgroup and its ancestors, 0 when none
+static size_t moe_bank_cgroup_bytes() {
+    char buf[512];
+    FILE * f = std::fopen("/proc/self/cgroup", "rb");
+    if (!f) {
+        return 0;
+    }
+    std::string rel;
+    while (std::fgets(buf, sizeof(buf), f)) {
+        if (std::strncmp(buf, "0::", 3) == 0) {
+            rel = buf + 3;
+            while (!rel.empty() && (rel.back() == '\n' || rel.back() == '\r')) {
+                rel.pop_back();
             }
+            break;
         }
+    }
+    std::fclose(f);
+    if (rel.empty()) {
+        return 0;
+    }
+
+    const std::string root = "/sys/fs/cgroup";
+    std::string path = root + rel;
+    while (!path.empty() && path.back() == '/') {
+        path.pop_back();
+    }
+    size_t best = 0;
+    while (true) {
+        size_t v = 0;
+        if (moe_bank_read_limit(path + "/memory.max", v) && (best == 0 || v < best)) {
+            best = v;
+        }
+        if (path == root) {
+            break;
+        }
+        const size_t slash = path.find_last_of('/');
+        if (slash == std::string::npos || slash < root.size()) {
+            path = root;
+        } else {
+            path.resize(slash);
+        }
+    }
+    return best;
+}
+
+// keep 250 MiB or 5% of the limit, whichever is larger
+static size_t moe_bank_margin_bytes(size_t limit) {
+    const size_t m = std::max<size_t>((size_t) 250*1024*1024, limit/20);
+    return std::min(m, limit);
+}
+
+size_t llama_context::moe_bank_available_bytes() {
+    const size_t limit = moe_bank_cgroup_bytes();
+    if (limit > 0) {
+        return limit;
     }
 
     // otherwise the memory the kernel expects to be available without swapping
-    f = std::fopen("/proc/meminfo", "rb");
+    char buf[128];
+    FILE * f = std::fopen("/proc/meminfo", "rb");
     if (f) {
         while (std::fgets(buf, sizeof(buf), f)) {
             unsigned long long kb = 0;
@@ -1066,17 +1130,20 @@ void llama_context::moe_bank_apply_budget() {
     const size_t  fixed    = moe_bank_fixed_bytes();
     const size_t  per_slot = moe_bank->expert_bytes_per_slot();
     const size_t  budget   = (size_t) cparams.moe_bank_budget_mib * 1024 * 1024;
+    const size_t  margin   = moe_bank_margin_bytes(budget);
+    const size_t  usable   = budget - margin;
 
     int32_t best = -1;
-    if (per_slot > 0 && budget > fixed) {
-        best = (int32_t) std::min<size_t>((budget - fixed)/per_slot, (size_t) n_expert);
+    if (per_slot > 0 && usable > fixed) {
+        best = (int32_t) std::min<size_t>((usable - fixed)/per_slot, (size_t) n_expert);
     }
     if (best < n_used) {
         throw std::runtime_error(format(
                 "MoE bank: the %d MiB budget cannot hold the minimum of %d slots per layer"
-                " (bank needs %.2f MiB over a fixed %.2f MiB)",
+                " (bank needs %.2f MiB over a fixed %.2f MiB, %.2f MiB kept as a safety margin)",
                 cparams.moe_bank_budget_mib, n_used,
-                (double) per_slot * n_used / (1024.0*1024.0), (double) fixed / (1024.0*1024.0)));
+                (double) per_slot * n_used / (1024.0*1024.0), (double) fixed / (1024.0*1024.0),
+                (double) margin / (1024.0*1024.0)));
     }
 
     if (best != moe_bank->n_slots()) {
@@ -1110,22 +1177,27 @@ void llama_context::moe_bank_preflight() {
     }
 
     const double mib = 1024.0*1024.0;
-    if (needed <= avail) {
-        LLAMA_LOG_INFO("%s: MoE bank: %.2f MiB needed, %.2f MiB available\n",
-                __func__, (double) needed/mib, (double) avail/mib);
+    const size_t margin = moe_bank_margin_bytes(avail);
+    const size_t usable = avail - margin;
+    if (needed <= usable) {
+        LLAMA_LOG_INFO("%s: MoE bank: %.2f MiB needed, %.2f MiB usable of %.2f MiB available"
+                " (%.2f MiB safety margin)\n",
+                __func__, (double) needed/mib, (double) usable/mib, (double) avail/mib,
+                (double) margin/mib);
         return;
     }
 
     // report the largest count that would fit, but never pick it silently
     const size_t  per_slot = moe_bank->expert_bytes_per_slot();
     int32_t best = 0;
-    if (per_slot > 0 && avail > fixed) {
-        best = (int32_t) std::min<size_t>((avail - fixed)/per_slot, (size_t) model.hparams.n_expert);
+    if (per_slot > 0 && usable > fixed) {
+        best = (int32_t) std::min<size_t>((usable - fixed)/per_slot, (size_t) model.hparams.n_expert);
     }
     throw std::runtime_error(format(
-            "MoE bank needs %.2f MiB for %d slots per layer, but only %.2f MiB are available;"
-            " the largest that fits is %d slots per layer",
-            (double) needed/mib, moe_bank->n_slots(), (double) avail/mib, best));
+            "MoE bank needs %.2f MiB for %d slots per layer, but only %.2f MiB are usable"
+            " of %.2f MiB available (%.2f MiB safety margin); the largest that fits is %d slots per layer",
+            (double) needed/mib, moe_bank->n_slots(), (double) usable/mib, (double) avail/mib,
+            (double) margin/mib, best));
 }
 
 void llama_context::synchronize() {

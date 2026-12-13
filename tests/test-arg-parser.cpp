@@ -197,6 +197,58 @@ static void test(void) {
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 
     {
+        printf("test-arg-parser: MoE on-disk bank arguments\n\n");
+
+        // the defaults leave the bank disabled, so stock inference is unchanged
+        common_params defaults;
+        assert(!defaults.moe_experts_ondisk);
+        assert(defaults.moe_bank_slots == 0);
+        assert(defaults.moe_bank_budget_mib == 0);
+
+        const auto defaults_mparams = common_model_params_to_llama(defaults);
+        const auto defaults_cparams = common_context_params_to_llama(defaults);
+        assert(!defaults_mparams.moe_experts_ondisk);
+        assert(defaults_cparams.moe_bank_slots == 0);
+        assert(defaults_cparams.moe_bank_budget_mib == 0);
+
+        // explicit slots and budget reach both parameter structs unchanged
+        common_params bank_params;
+        argv = {"binary_name", "-m", "test-model.gguf", "--moe-experts-ondisk", "--moe-bank-slots", "4", "--moe-bank-budget-mib", "4096"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), bank_params, LLAMA_EXAMPLE_COMMON));
+        assert(bank_params.moe_experts_ondisk);
+        assert(bank_params.moe_bank_slots == 4);
+        assert(bank_params.moe_bank_budget_mib == 4096);
+
+        const auto bank_mparams = common_model_params_to_llama(bank_params);
+        const auto bank_cparams = common_context_params_to_llama(bank_params);
+        assert(bank_mparams.moe_experts_ondisk);
+        assert(bank_cparams.moe_bank_slots == 4);
+        assert(bank_cparams.moe_bank_budget_mib == 4096);
+
+        // the negated flag flips the model option off again
+        argv = {"binary_name", "-m", "test-model.gguf", "--moe-experts-ondisk", "--no-moe-experts-ondisk"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), bank_params, LLAMA_EXAMPLE_COMMON));
+        assert(!bank_params.moe_experts_ondisk);
+        assert(!common_model_params_to_llama(bank_params).moe_experts_ondisk);
+
+        // the bank options do not enable the on-disk mode on their own
+        common_params slots_only;
+        argv = {"binary_name", "-m", "test-model.gguf", "--moe-bank-slots", "8"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), slots_only, LLAMA_EXAMPLE_COMMON));
+        assert(!slots_only.moe_experts_ondisk);
+        assert(slots_only.moe_bank_slots == 8);
+
+        // negative values are invalid
+        common_params neg_params;
+        argv = {"binary_name", "--moe-bank-slots", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), neg_params, LLAMA_EXAMPLE_COMMON));
+        argv = {"binary_name", "--moe-bank-budget-mib", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), neg_params, LLAMA_EXAMPLE_COMMON));
+        assert(neg_params.moe_bank_slots == 0);
+        assert(neg_params.moe_bank_budget_mib == 0);
+    }
+
+    {
         common_params penalty_params;
         assert(penalty_params.sampling.penalty_last_n == 64);
         assert(penalty_params.sampling.dry_penalty_last_n == 64);
