@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-bank-budget.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1489,7 +1490,13 @@ struct llama_model::impl {
     llama_mlocks mlock_mmaps;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
-    std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+    // the kind records how the buffers of that context are backed, see memory_breakdown_by_kind()
+    struct ctx_buffers {
+        ggml_context_ptr ctx;
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        llama_model_buffer_kind kind = llama_model_buffer_kind::anon;
+    };
+    std::vector<ctx_buffers> ctxs_bufs;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -2087,7 +2094,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
         const bool no_data = ctx_key.no_data;
 
-        if (!no_data && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        // a host pointer buffer wraps a file mapping, a foreign device may pin it, mlock pins it too
+        const bool is_mapped = !no_data && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer &&
+            buffer_from_host_ptr_supported && is_default_buft;
+        const bool is_cpu_dev = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        const llama_model_buffer_kind kind = llama_model_buffer_kind_of(is_mapped, is_cpu_dev, is_lazy_mapped, use_mlock);
+
+        if (is_mapped) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2150,7 +2163,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             buf_ptrs.emplace_back(buf.get());
         }
 
-        pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+        pimpl->ctxs_bufs.push_back({ std::move(ctx_ptr), std::move(bufs), kind });
 
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
@@ -2172,8 +2185,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // print memory requirements per buffer type
-    for (auto & [_, bufs] : pimpl->ctxs_bufs) {
-        for (auto & buf: bufs) {
+    for (auto & cb : pimpl->ctxs_bufs) {
+        for (auto & buf: cb.bufs) {
             LLAMA_LOG_INFO("%s: %12s model buffer size = %8.2f MiB\n",
                 __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0);
         }
@@ -2495,7 +2508,7 @@ void llama_model_base::load_tensors_hadamard() {
 
                 std::vector<ggml_backend_buffer_ptr> buffers;
                 buffers.emplace_back(std::move(buffer));
-                pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+                pimpl->ctxs_bufs.push_back({ std::move(ctx), std::move(buffers), llama_model_buffer_kind::anon });
                 rotations.push_back({ block_size, buft, rotation });
                 it = std::prev(rotations.end());
             }
@@ -2540,7 +2553,7 @@ void llama_model_base::load_tensors_hadamard() {
 
                     std::vector<ggml_backend_buffer_ptr> buffers;
                     buffers.emplace_back(std::move(buffer));
-                    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+                    pimpl->ctxs_bufs.push_back({ std::move(ctx), std::move(buffers), llama_model_buffer_kind::anon });
                     st = sign_tensors.emplace(key, signs).first;
                 }
                 sign_tensor = st->second;
@@ -2689,18 +2702,43 @@ const llama_moe_expert_index & llama_model::expert_index() const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
-    for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+    for (const auto & cb : pimpl->ctxs_bufs) {
         if (no_alloc()) {
-            GGML_ASSERT(bufs.size() == 1);
-            ggml_backend_buffer_t buf = bufs[0].get();
+            GGML_ASSERT(cb.bufs.size() == 1);
+            ggml_backend_buffer_t buf = cb.bufs[0].get();
             GGML_ASSERT(ggml_backend_buffer_get_base(buf) == nullptr);
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
-            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(cb.ctx.get(), buft);
         } else {
-            for (const auto & buf : bufs) {
+            for (const auto & buf : cb.bufs) {
                 // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
                 ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
             }
+        }
+    }
+    return ret;
+}
+
+llama_model_memory_breakdown llama_model::memory_breakdown_by_kind() const {
+    llama_model_memory_breakdown ret;
+    for (const auto & cb : pimpl->ctxs_bufs) {
+        size_t bytes = 0;
+        if (no_alloc()) {
+            GGML_ASSERT(cb.bufs.size() == 1);
+            ggml_backend_buffer_t buf = cb.bufs[0].get();
+            GGML_ASSERT(ggml_backend_buffer_get_base(buf) == nullptr);
+            bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(cb.ctx.get(), ggml_backend_buffer_get_type(buf));
+        } else {
+            for (const auto & buf : cb.bufs) {
+                bytes += ggml_backend_buffer_get_size(buf.get());
+            }
+        }
+
+        switch (cb.kind) {
+            case llama_model_buffer_kind::anon:   ret.anon   += bytes; break;
+            case llama_model_buffer_kind::mapped: ret.mapped += bytes; break;
+            case llama_model_buffer_kind::lazy:   ret.lazy   += bytes; break;
+            case llama_model_buffer_kind::other:  ret.other  += bytes; break;
         }
     }
     return ret;

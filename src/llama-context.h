@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-bank.h"
+#include "llama-moe-bank-budget.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -324,8 +325,9 @@ private:
     // refuse a MoE bank that does not fit the cgroup limit or the available memory
     void moe_bank_preflight();
 
-    // resident weights, KV cache, compute buffers, staging and scratch, without the bank slots
-    size_t moe_bank_fixed_bytes() const;
+    // resident weights, KV cache, compute buffers, staging and scratch, split by how the model buffers are backed
+    // the bank slots are not part of this
+    llama_moe_bank_memory moe_bank_memory() const;
 
     // cgroup memory.max when set, otherwise MemAvailable, 0 if unknown
     static size_t moe_bank_available_bytes();

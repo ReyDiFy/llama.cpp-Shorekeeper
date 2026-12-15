@@ -378,6 +378,21 @@ llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 llama_build_and_test(test-moe-ssd-sync.cpp LINK ggml Threads::Threads)
 
+# MoE bank memory accounting: buffer classification and preflight arithmetic
+add_executable(test-moe-bank-budget test-moe-bank-budget.cpp)
+target_compile_features(test-moe-bank-budget PRIVATE cxx_std_17)
+target_include_directories(test-moe-bank-budget PRIVATE ${PROJECT_SOURCE_DIR}/src)
+if (LLAMA_TESTS_INSTALL)
+    install(TARGETS test-moe-bank-budget RUNTIME)
+endif()
+
+add_test(
+    NAME test-moe-bank-budget
+    WORKING_DIRECTORY .
+    COMMAND $<TARGET_FILE:test-moe-bank-budget>
+)
+set_property(TEST test-moe-bank-budget PROPERTY LABELS "main behavior")
+
 # Phase 04: MoE SSD direct reader tests
 # Build test with test-only hooks and minimal dependencies (no ggml, just Threads + nlohmann_json)
 # Compile the reader source directly with LLAMA_MOE_SSD_TESTING for test hooks

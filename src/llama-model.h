@@ -815,6 +815,14 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+// model buffer bytes split by how they are backed, see llama_model_buffer_kind
+struct llama_model_memory_breakdown {
+    size_t anon   = 0;
+    size_t mapped = 0;
+    size_t lazy   = 0;
+    size_t other  = 0;
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -1043,6 +1051,9 @@ struct llama_model {
     const llama_moe_expert_index & expert_index() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // the same bytes split by how the buffers are backed
+    llama_model_memory_breakdown memory_breakdown_by_kind() const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

@@ -998,24 +998,39 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
-size_t llama_context::moe_bank_fixed_bytes() const {
-    size_t res = 0;
-    if (moe_bank) {
-        res += moe_bank->scratch_bytes();
-        res += moe_bank->staging_bytes();
-    }
-    for (const auto & [buft, size] : model.memory_breakdown()) {
-        res += size;
-    }
+llama_moe_bank_memory llama_context::moe_bank_memory() const {
+    llama_moe_bank_memory res;
+
+    const llama_model_memory_breakdown mb = model.memory_breakdown_by_kind();
+    res.anon   = mb.anon;
+    res.mapped = mb.mapped;
+    res.lazy   = mb.lazy;
+    res.other  = mb.other;
+
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
-            res += size;
+            res.kv += size;
         }
     }
     for (const auto & backend : backends) {
-        res += ggml_backend_sched_get_buffer_size(sched.get(), backend.get());
+        res.compute += ggml_backend_sched_get_buffer_size(sched.get(), backend.get());
+    }
+    if (moe_bank) {
+        res.scratch = moe_bank->scratch_bytes();
+        res.staging = moe_bank->staging_bytes();
     }
     return res;
+}
+
+// the components of the estimate, one line, for the preflight diagnostic
+static std::string moe_bank_memory_str(const llama_moe_bank_memory & mem) {
+    const double mib = 1024.0*1024.0;
+    return format("anon %.2f MiB, mapped %.2f MiB (reclaimable), lazy %.2f MiB (reclaimable),"
+            " other %.2f MiB, kv %.2f MiB, compute %.2f MiB, scratch %.2f MiB, staging %.2f MiB;"
+            " fixed %.2f MiB",
+            (double) mem.anon/mib, (double) mem.mapped/mib, (double) mem.lazy/mib,
+            (double) mem.other/mib, (double) mem.kv/mib, (double) mem.compute/mib,
+            (double) mem.scratch/mib, (double) mem.staging/mib, (double) mem.fixed()/mib);
 }
 
 // read a numeric memory.max, false when the file is missing or holds "max"
@@ -1127,23 +1142,22 @@ void llama_context::moe_bank_apply_budget() {
 
     const int32_t n_used   = (int32_t) model.hparams.n_expert_used_max();
     const int32_t n_expert = (int32_t) model.hparams.n_expert;
-    const size_t  fixed    = moe_bank_fixed_bytes();
-    const size_t  per_slot = moe_bank->expert_bytes_per_slot();
-    const size_t  budget   = (size_t) cparams.moe_bank_budget_mib * 1024 * 1024;
-    const size_t  margin   = moe_bank_margin_bytes(budget);
-    const size_t  usable   = budget - margin;
 
-    int32_t best = -1;
-    if (per_slot > 0 && usable > fixed) {
-        best = (int32_t) std::min<size_t>((usable - fixed)/per_slot, (size_t) n_expert);
-    }
+    llama_moe_bank_budget budget;
+    budget.mem      = moe_bank_memory();
+    budget.per_slot = moe_bank->expert_bytes_per_slot();
+    budget.n_expert = n_expert;
+    budget.avail    = (size_t) cparams.moe_bank_budget_mib * 1024 * 1024;
+    budget.margin   = moe_bank_margin_bytes(budget.avail);
+
+    const int32_t best = budget.select_slots();
     if (best < n_used) {
         throw std::runtime_error(format(
                 "MoE bank: the %d MiB budget cannot hold the minimum of %d slots per layer"
-                " (bank needs %.2f MiB over a fixed %.2f MiB, %.2f MiB kept as a safety margin)",
+                " (bank needs %.2f MiB over a fixed %.2f MiB, %.2f MiB kept as a safety margin; %s)",
                 cparams.moe_bank_budget_mib, n_used,
-                (double) per_slot * n_used / (1024.0*1024.0), (double) fixed / (1024.0*1024.0),
-                (double) margin / (1024.0*1024.0)));
+                (double) budget.per_slot * n_used / (1024.0*1024.0), (double) budget.mem.fixed() / (1024.0*1024.0),
+                (double) budget.margin / (1024.0*1024.0), moe_bank_memory_str(budget.mem).c_str()));
     }
 
     if (best != moe_bank->n_slots()) {
@@ -1168,36 +1182,40 @@ void llama_context::moe_bank_preflight() {
     }
 #endif
 
-    const size_t fixed = moe_bank_fixed_bytes();
-    const size_t needed = fixed + moe_bank->bank_bytes();
     const size_t avail = moe_bank_available_bytes();
     if (avail == 0) {
         LLAMA_LOG_WARN("%s: cannot read the memory limit, skipping the MoE bank preflight\n", __func__);
         return;
     }
 
+    llama_moe_bank_budget budget;
+    budget.mem      = moe_bank_memory();
+    budget.bank     = moe_bank->bank_bytes();
+    budget.per_slot = moe_bank->expert_bytes_per_slot();
+    budget.n_expert = (int32_t) model.hparams.n_expert;
+    budget.avail    = avail;
+    budget.margin   = moe_bank_margin_bytes(avail);
+
     const double mib = 1024.0*1024.0;
-    const size_t margin = moe_bank_margin_bytes(avail);
-    const size_t usable = avail - margin;
-    if (needed <= usable) {
-        LLAMA_LOG_INFO("%s: MoE bank: %.2f MiB needed, %.2f MiB usable of %.2f MiB available"
+    LLAMA_LOG_INFO("%s: MoE bank memory: %s\n", __func__, moe_bank_memory_str(budget.mem).c_str());
+
+    if (budget.fits()) {
+        LLAMA_LOG_INFO("%s: MoE bank: %.2f MiB needed for %d slots per layer"
+                " (%.2f MiB fixed + %.2f MiB bank), %.2f MiB usable of %.2f MiB available"
                 " (%.2f MiB safety margin)\n",
-                __func__, (double) needed/mib, (double) usable/mib, (double) avail/mib,
-                (double) margin/mib);
+                __func__, (double) budget.needed()/mib, moe_bank->n_slots(),
+                (double) budget.mem.fixed()/mib, (double) budget.bank/mib,
+                (double) budget.usable()/mib, (double) avail/mib, (double) budget.margin/mib);
         return;
     }
 
     // report the largest count that would fit, but never pick it silently
-    const size_t  per_slot = moe_bank->expert_bytes_per_slot();
-    int32_t best = 0;
-    if (per_slot > 0 && usable > fixed) {
-        best = (int32_t) std::min<size_t>((usable - fixed)/per_slot, (size_t) model.hparams.n_expert);
-    }
     throw std::runtime_error(format(
             "MoE bank needs %.2f MiB for %d slots per layer, but only %.2f MiB are usable"
-            " of %.2f MiB available (%.2f MiB safety margin); the largest that fits is %d slots per layer",
-            (double) needed/mib, moe_bank->n_slots(), (double) usable/mib, (double) avail/mib,
-            (double) margin/mib, best));
+            " of %.2f MiB available (%.2f MiB safety margin); the largest that fits is %d slots per layer;"
+            " %s",
+            (double) budget.needed()/mib, moe_bank->n_slots(), (double) budget.usable()/mib, (double) avail/mib,
+            (double) budget.margin/mib, budget.select_slots(), moe_bank_memory_str(budget.mem).c_str()));
 }
 
 void llama_context::synchronize() {
