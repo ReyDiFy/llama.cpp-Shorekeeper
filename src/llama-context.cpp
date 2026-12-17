@@ -1026,11 +1026,10 @@ llama_moe_bank_memory llama_context::moe_bank_memory() const {
 static std::string moe_bank_memory_str(const llama_moe_bank_memory & mem) {
     const double mib = 1024.0*1024.0;
     return format("anon %.2f MiB, mapped %.2f MiB (reclaimable), lazy %.2f MiB (reclaimable),"
-            " other %.2f MiB, kv %.2f MiB, compute %.2f MiB, scratch %.2f MiB, staging %.2f MiB;"
-            " fixed %.2f MiB",
+            " other %.2f MiB, kv %.2f MiB, compute %.2f MiB, scratch %.2f MiB, staging %.2f MiB",
             (double) mem.anon/mib, (double) mem.mapped/mib, (double) mem.lazy/mib,
             (double) mem.other/mib, (double) mem.kv/mib, (double) mem.compute/mib,
-            (double) mem.scratch/mib, (double) mem.staging/mib, (double) mem.fixed()/mib);
+            (double) mem.scratch/mib, (double) mem.staging/mib);
 }
 
 // read a numeric memory.max, false when the file is missing or holds "max"
@@ -1106,11 +1105,15 @@ static size_t moe_bank_margin_bytes(size_t limit) {
     return std::min(m, limit);
 }
 
-size_t llama_context::moe_bank_available_bytes() {
+size_t llama_context::moe_bank_available_bytes(bool & is_limit) {
     const size_t limit = moe_bank_cgroup_bytes();
     if (limit > 0) {
+        is_limit = true;
         return limit;
     }
+
+    // MemAvailable already excludes what is allocated so far, see llama_moe_bank_budget
+    is_limit = false;
 
     // otherwise the memory the kernel expects to be available without swapping
     char buf[128];
@@ -1182,29 +1185,37 @@ void llama_context::moe_bank_preflight() {
     }
 #endif
 
-    const size_t avail = moe_bank_available_bytes();
+    bool avail_is_limit = true;
+    const size_t avail = moe_bank_available_bytes(avail_is_limit);
     if (avail == 0) {
         LLAMA_LOG_WARN("%s: cannot read the memory limit, skipping the MoE bank preflight\n", __func__);
         return;
     }
 
     llama_moe_bank_budget budget;
-    budget.mem      = moe_bank_memory();
-    budget.bank     = moe_bank->bank_bytes();
-    budget.per_slot = moe_bank->expert_bytes_per_slot();
-    budget.n_expert = (int32_t) model.hparams.n_expert;
-    budget.avail    = avail;
-    budget.margin   = moe_bank_margin_bytes(avail);
+    budget.mem            = moe_bank_memory();
+    budget.bank           = moe_bank->bank_bytes();
+    budget.per_slot       = moe_bank->expert_bytes_per_slot();
+    budget.n_expert       = (int32_t) model.hparams.n_expert;
+    budget.avail          = avail;
+    budget.margin         = moe_bank_margin_bytes(avail);
+    budget.avail_is_limit = avail_is_limit;
 
     const double mib = 1024.0*1024.0;
     LLAMA_LOG_INFO("%s: MoE bank memory: %s\n", __func__, moe_bank_memory_str(budget.mem).c_str());
 
+    // with a cgroup or user limit the resident part counts, with MemAvailable it is already in use
+    const std::string counted = budget.avail_is_limit
+            ? format("counted %.2f MiB fixed + %.2f MiB bank",
+                    (double) budget.mem.fixed()/mib, (double) budget.bank/mib)
+            : format("counted %.2f MiB bank + %.2f MiB scratch + %.2f MiB staging, resident part already in use",
+                    (double) budget.bank/mib, (double) budget.mem.scratch/mib, (double) budget.mem.staging/mib);
+
     if (budget.fits()) {
         LLAMA_LOG_INFO("%s: MoE bank: %.2f MiB needed for %d slots per layer"
-                " (%.2f MiB fixed + %.2f MiB bank), %.2f MiB usable of %.2f MiB available"
+                " (%s), %.2f MiB usable of %.2f MiB available"
                 " (%.2f MiB safety margin)\n",
-                __func__, (double) budget.needed()/mib, moe_bank->n_slots(),
-                (double) budget.mem.fixed()/mib, (double) budget.bank/mib,
+                __func__, (double) budget.needed()/mib, moe_bank->n_slots(), counted.c_str(),
                 (double) budget.usable()/mib, (double) avail/mib, (double) budget.margin/mib);
         return;
     }
@@ -1213,9 +1224,10 @@ void llama_context::moe_bank_preflight() {
     throw std::runtime_error(format(
             "MoE bank needs %.2f MiB for %d slots per layer, but only %.2f MiB are usable"
             " of %.2f MiB available (%.2f MiB safety margin); the largest that fits is %d slots per layer;"
-            " %s",
+            " %s (%s)",
             (double) budget.needed()/mib, moe_bank->n_slots(), (double) budget.usable()/mib, (double) avail/mib,
-            (double) budget.margin/mib, budget.select_slots(), moe_bank_memory_str(budget.mem).c_str()));
+            (double) budget.margin/mib, budget.select_slots(), moe_bank_memory_str(budget.mem).c_str(),
+            counted.c_str()));
 }
 
 void llama_context::synchronize() {

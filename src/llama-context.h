@@ -330,7 +330,8 @@ private:
     llama_moe_bank_memory moe_bank_memory() const;
 
     // cgroup memory.max when set, otherwise MemAvailable, 0 if unknown
-    static size_t moe_bank_available_bytes();
+    // is_limit tells the two apart: a cgroup limit counts every byte, MemAvailable does not
+    static size_t moe_bank_available_bytes(bool & is_limit);
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
