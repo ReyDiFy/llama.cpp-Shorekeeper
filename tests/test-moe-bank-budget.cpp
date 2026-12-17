@@ -206,6 +206,38 @@ static void test_memavailable_not_double_counted() {
     CHECK(b.select_slots() == 0);
 }
 
+// the device copy of the scratch for GPU prefill is not reclaimable, it takes RAM like the bank
+static void test_gpu_scratch() {
+    llama_moe_bank_budget b;
+    b.mem.anon    = mib(400);
+    b.mem.scratch = mib(160);
+    b.mem.staging = mib(3);
+    b.per_slot    = mib(72);
+    b.n_expert    = 256;
+    b.avail       = mib(3584);
+    b.margin      = mib(250);
+
+    // usable 3334, no device copy: room for 38 slots
+    CHECK(b.mem.fixed() == mib(563));
+    CHECK(b.select_slots() == 38);
+
+    // a 256 MiB device copy leaves room for fewer slots
+    b.mem.gpu = mib(256);
+    CHECK(b.mem.fixed() == mib(819));
+    CHECK(b.select_slots() == 34);
+
+    // it is allocated with the bank, so it counts as pending against MemAvailable
+    b.avail_is_limit = false;
+    CHECK(b.needed() == mib(160 + 3 + 256));
+    b.bank = mib(72)*8;
+    CHECK(b.needed() == mib(72*8 + 160 + 3 + 256));
+
+    // and it counts as fixed against a cgroup limit, where the resident part counts too
+    b.avail_is_limit = true;
+    b.bank = 0;
+    CHECK(b.needed() == mib(400 + 160 + 3 + 256));
+}
+
 int main() {
     test_anon();
     test_mapped();
@@ -216,6 +248,7 @@ int main() {
     test_refusal();
     test_qwen4_run();
     test_memavailable_not_double_counted();
+    test_gpu_scratch();
 
     printf("checks=%d failed=%d\n", n_checks, n_failed);
     if (n_failed != 0) {

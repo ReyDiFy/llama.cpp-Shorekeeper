@@ -625,9 +625,10 @@ struct common_params {
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
-    bool    moe_experts_ondisk  = false; // keep the routed expert tensors in the model files and stream them into a host bank
-    int32_t moe_bank_slots      = 0;     // host expert slots per layer for the on-disk MoE bank, 0 = disabled
-    int32_t moe_bank_budget_mib = 0;     // host memory budget in MiB for the on-disk MoE bank, 0 = disabled
+    bool    moe_experts_ondisk   = false; // keep the routed expert tensors in the model files and stream them into a host bank
+    int32_t moe_bank_slots       = 0;     // host expert slots per layer for the on-disk MoE bank, 0 = disabled
+    int32_t moe_bank_budget_mib  = 0;     // host memory budget in MiB for the on-disk MoE bank, 0 = disabled
+    bool    moe_bank_gpu_prefill = false; // run the prefill expert matmuls of the offloaded layers on the GPU
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

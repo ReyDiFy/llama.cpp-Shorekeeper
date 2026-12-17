@@ -1515,6 +1515,7 @@ struct llama_model::impl {
     std::vector<float> tensor_split_owned;
 
     bool moe_experts_ondisk = false;
+    bool moe_bank_gpu_prefill = false;
     llama_moe_expert_index expert_index;
 };
 
@@ -1881,11 +1882,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const bool use_mmap_buffer = true;
 
+    if (params.moe_bank_gpu_prefill && !params.moe_experts_ondisk) {
+        throw std::runtime_error("moe_bank_gpu_prefill needs moe_experts_ondisk: the bank keeps the experts on disk");
+    }
+
     if (params.moe_experts_ondisk) {
         // -ngl > 0 is an explicit request, and auto (-1) means all layers when a GPU device exists
         const bool has_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
-        if (params.n_gpu_layers > 0 || (has_gpu && n_gpu_layers > 0)) {
-            throw std::runtime_error("moe_experts_ondisk is not supported with GPU offload (n_gpu_layers > 0)");
+        if (!params.moe_bank_gpu_prefill && (params.n_gpu_layers > 0 || (has_gpu && n_gpu_layers > 0))) {
+            throw std::runtime_error("moe_experts_ondisk is not supported with GPU offload (n_gpu_layers > 0) unless moe_bank_gpu_prefill is on");
         }
         if (split_mode == LLAMA_SPLIT_MODE_TENSOR) {
             throw std::runtime_error("moe_experts_ondisk is not supported with LLAMA_SPLIT_MODE_TENSOR");
@@ -2197,6 +2202,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // tensor data still needs them to create a matching context
         pimpl->expert_index = std::move(ml.expert_index);
         pimpl->moe_experts_ondisk = params.moe_experts_ondisk;
+        pimpl->moe_bank_gpu_prefill = params.moe_bank_gpu_prefill;
         return true;
     }
 
@@ -2217,6 +2223,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     pimpl->expert_index = std::move(ml.expert_index);
     pimpl->moe_experts_ondisk = params.moe_experts_ondisk;
+    pimpl->moe_bank_gpu_prefill = params.moe_bank_gpu_prefill;
 
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
@@ -2694,6 +2701,10 @@ bool llama_model::no_host() const {
 
 bool llama_model::moe_experts_ondisk() const {
     return pimpl->moe_experts_ondisk;
+}
+
+bool llama_model::moe_bank_gpu_prefill() const {
+    return pimpl->moe_bank_gpu_prefill;
 }
 
 const llama_moe_expert_index & llama_model::expert_index() const {
@@ -3799,6 +3810,7 @@ llama_model_params llama_model_default_params() {
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
         /*.moe_experts_ondisk          =*/ false,
+        /*.moe_bank_gpu_prefill        =*/ false,
     };
 
     return result;

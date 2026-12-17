@@ -184,6 +184,12 @@ struct llama_moe_bank::impl {
         ggml_tensor * scratch_down    = nullptr;
         ggml_tensor * scratch_gate_up = nullptr;
 
+        // device copies of the scratch set, GPU prefill only
+        ggml_tensor * dev_up      = nullptr;
+        ggml_tensor * dev_gate    = nullptr;
+        ggml_tensor * dev_down    = nullptr;
+        ggml_tensor * dev_gate_up = nullptr;
+
         ggml_tensor * slot_map = nullptr; // I32 [1, n_expert]
 
         std::vector<int32_t> slot_of;     // expert -> slot, -1 if not resident
@@ -220,6 +226,7 @@ struct llama_moe_bank::impl {
         int32_t il;
         int64_t n_tokens;
         bool    prefill;
+        bool    gpu;
         const ggml_tensor * ids;
         bool    user_cb;
     };
@@ -235,6 +242,13 @@ struct llama_moe_bank::impl {
 
     ggml_context_ptr buf_ctx;
     ggml_backend_buffer_ptr buf;
+
+    // device copies of the scratch set, used by the prefill of the offloaded layers
+    ggml_backend_t gpu_backend = nullptr;
+    ggml_backend_dev_t gpu_dev  = nullptr;
+    ggml_context_ptr gpu_ctx;
+    ggml_backend_buffer_ptr gpu_buf;
+    std::map<const ggml_tensor *, ggml_tensor *> gpu_scratch;
 
     std::vector<llama_moe_ssd::reader *> readers;
 
@@ -347,6 +361,8 @@ struct llama_moe_bank::impl {
             llama_moe_ssd::close(r);
         }
         readers.clear();
+        gpu_buf.reset();
+        gpu_ctx.reset();
         buf.reset();
         buf_ctx.reset();
 
@@ -546,6 +562,122 @@ struct llama_moe_bank::impl {
                 std::memset(l.slot_map->data, 0, ggml_nbytes(l.slot_map));
             }
         }
+    }
+
+    ggml_tensor * mirror_of(ggml_tensor * src) const {
+        if (src == nullptr) {
+            return nullptr;
+        }
+        const auto it = gpu_scratch.find(src);
+        return it == gpu_scratch.end() ? nullptr : it->second;
+    }
+
+    void enable_gpu_prefill(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+        if (gpu_backend != nullptr) {
+            return;
+        }
+        if (backend == nullptr || buft == nullptr) {
+            throw std::runtime_error("the MoE bank GPU prefill needs a GPU backend and buffer type");
+        }
+        const ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (dev == nullptr) {
+            throw std::runtime_error("the MoE bank GPU prefill backend has no device");
+        }
+
+        // the device scratch is shared by all layers, so they must all use this device
+        int32_t n_gpu = 0;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if (!layers[il].active()) {
+                continue;
+            }
+            const ggml_backend_dev_t layer_dev = model.dev_layer(il);
+            if (layer_dev == nullptr || ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            if (layer_dev != dev) {
+                throw std::runtime_error(format(
+                        "the MoE bank GPU prefill supports one GPU, layer %d is on %s but the prefill backend is %s",
+                        il, ggml_backend_dev_name(layer_dev), ggml_backend_dev_name(dev)));
+            }
+            ++n_gpu;
+        }
+        if (n_gpu == 0) {
+            throw std::runtime_error("the MoE bank GPU prefill is enabled, but no on-disk expert layer is offloaded; raise -ngl");
+        }
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ (size_t) (scratch.size() + 16)*ggml_tensor_overhead() + 1024*1024,
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        gpu_ctx.reset(ggml_init(params));
+        if (!gpu_ctx) {
+            throw std::runtime_error("failed to create the MoE bank GPU prefill context");
+        }
+        for (const auto & [key, src] : scratch) {
+            ggml_tensor * dst = ggml_dup_tensor(gpu_ctx.get(), src);
+            ggml_format_name(dst, "moe_bank.gpu.%s", src->name);
+            gpu_scratch.emplace(src, dst);
+        }
+
+        gpu_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(gpu_ctx.get(), buft));
+        if (!gpu_buf) {
+            throw std::runtime_error(format(
+                    "the MoE bank GPU prefill cannot allocate %.2f MiB of expert scratch on %s",
+                    (double) scratch_bytes() / (1024.0*1024.0), ggml_backend_dev_name(dev)));
+        }
+        // the expert matmuls prefer the backend of their weight, as for resident weights
+        ggml_backend_buffer_set_usage(gpu_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        // the host bank also holds weights: without this the decode graph copies the expert tensors
+        // to the CPU split as if they were activations
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        for (int32_t il = 0; il < n_layer; ++il) {
+            layer & l = layers[il];
+            if (!l.active()) {
+                continue;
+            }
+            l.dev_up      = mirror_of(l.scratch_up);
+            l.dev_gate    = mirror_of(l.scratch_gate);
+            l.dev_down    = mirror_of(l.scratch_down);
+            l.dev_gate_up = mirror_of(l.scratch_gate_up);
+            if ((l.scratch_up      && !l.dev_up)      ||
+                (l.scratch_gate    && !l.dev_gate)    ||
+                (l.scratch_down    && !l.dev_down)    ||
+                (l.scratch_gate_up && !l.dev_gate_up)) {
+                throw std::runtime_error(format("the MoE bank GPU prefill has no device copy of the layer %d scratch", il));
+            }
+        }
+
+        // fail here, not with an assert, when the backend cannot run the expert matmuls
+        ggml_context * tmp = ggml_init({
+            /*.mem_size   =*/ (size_t) (2*scratch.size() + 16)*ggml_tensor_overhead() + 1024*1024,
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        });
+        if (!tmp) {
+            throw std::runtime_error("failed to create the MoE bank GPU prefill check context");
+        }
+        for (const auto & [key, src] : scratch) {
+            ggml_tensor * w   = mirror_of(src);
+            ggml_tensor * as  = ggml_needs_scale(w->type) ? ggml_new_tensor_1d(tmp, GGML_TYPE_F32, 1) : nullptr;
+            ggml_tensor * a   = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, w->ne[0], 1, 8);
+            ggml_tensor * ids = ggml_new_tensor_2d(tmp, GGML_TYPE_I32, n_used, 8);
+            ggml_tensor * op  = ggml_mul_mat_id_ext(tmp, w, a, ids, as, nullptr);
+            if (!ggml_backend_supports_op(backend, op)) {
+                ggml_free(tmp);
+                throw std::runtime_error(format(
+                        "the MoE bank GPU prefill cannot run %s expert matmuls on %s",
+                        ggml_type_name(src->type), ggml_backend_dev_name(dev)));
+            }
+        }
+        ggml_free(tmp);
+
+        gpu_backend = backend;
+        gpu_dev     = dev;
+
+        LLAMA_LOG_INFO("%s: MoE bank: GPU prefill scratch %.2f MiB on %s, %d expert layers offloaded\n",
+                __func__, (double) gpu_bytes() / (1024.0*1024.0), ggml_backend_dev_name(dev), n_gpu);
     }
 
     void open_readers() {
@@ -965,6 +1097,22 @@ struct llama_moe_bank::impl {
         prefill_bytes += n_read;
         ++prefill_fills;
 
+        // the graph of an offloaded layer reads the device copy of the scratch
+        if (tg.gpu) {
+            const size_t n = (size_t) uniq.size();
+            // synchronous: the host scratch is reused by the next fill, so the copy must be done
+            auto upload = [&](const ggml_tensor * src, ggml_tensor * dst) {
+                if (src == nullptr || dst == nullptr) {
+                    return;
+                }
+                ggml_backend_tensor_set(dst, src->data, 0, n * (size_t) src->nb[2]);
+            };
+            upload(l.scratch_up,      l.dev_up);
+            upload(l.scratch_gate,    l.dev_gate);
+            upload(l.scratch_down,    l.dev_down);
+            upload(l.scratch_gate_up, l.dev_gate_up);
+        }
+
         int32_t * sm = (int32_t *) l.slot_map->data;
 #ifdef LLAMA_MOE_BANK_TESTING
         const bool skip_slot_update = (test_mode & TEST_SKIP_SLOT_UPDATE) != 0;
@@ -1018,6 +1166,10 @@ struct llama_moe_bank::impl {
             res += ggml_nbytes(t);
         }
         return res;
+    }
+
+    size_t gpu_bytes() const {
+        return gpu_buf ? ggml_backend_buffer_get_size(gpu_buf.get()) : 0;
     }
 
     size_t expert_bytes_per_slot() const {
@@ -1080,10 +1232,13 @@ llama_moe_bank_layer llama_moe_bank::build_layer(
         throw std::runtime_error("the MoE bank needs I32 expert ids");
     }
 
+    const bool prefill = n_tokens > 1;
+    const bool gpu = prefill && pimpl->gpu_backend != nullptr && pimpl->gpu_dev == pimpl->model.dev_layer(il);
+
     // the last layer is cropped to the output tokens, so a ubatch without outputs
     // keeps zero tokens here; the expert matmuls are empty and need no fill
     if (n_tokens > 0) {
-        pimpl->targets.push_back({ il, n_tokens, n_tokens > 1, selected_experts, false });
+        pimpl->targets.push_back({ il, n_tokens, prefill, gpu, selected_experts, false });
     }
 
     ggml_tensor * ids = selected_experts;
@@ -1096,18 +1251,26 @@ llama_moe_bank_layer llama_moe_bank::build_layer(
     slots = ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
 
     res.active  = true;
-    // prefill uses the shared scratch set, decode keeps the per-layer LRU bank
-    const bool prefill = n_tokens > 1;
-    res.up      = prefill ? l.scratch_up      : l.up;
-    res.gate    = prefill ? l.scratch_gate    : l.gate;
-    res.down    = prefill ? l.scratch_down    : l.down;
-    res.gate_up = prefill ? l.scratch_gate_up : l.gate_up;
+    res.gpu_prefill = gpu;
+    // prefill uses the shared scratch set (or its device copy), decode keeps the per-layer LRU bank
+    res.up      = gpu ? l.dev_up      : prefill ? l.scratch_up      : l.up;
+    res.gate    = gpu ? l.dev_gate    : prefill ? l.scratch_gate    : l.gate;
+    res.down    = gpu ? l.dev_down    : prefill ? l.scratch_down    : l.down;
+    res.gate_up = gpu ? l.dev_gate_up : prefill ? l.scratch_gate_up : l.gate_up;
     res.slots   = slots;
     return res;
 }
 
 void llama_moe_bank::begin_graph() {
     pimpl->targets.clear();
+}
+
+void llama_moe_bank::enable_gpu_prefill(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    pimpl->enable_gpu_prefill(backend, buft);
+}
+
+bool llama_moe_bank::gpu_prefill() const {
+    return pimpl->gpu_backend != nullptr;
 }
 
 bool llama_moe_bank::is_target(const ggml_tensor * t) const {
@@ -1162,6 +1325,10 @@ size_t llama_moe_bank::bank_bytes() const {
 
 size_t llama_moe_bank::scratch_bytes() const {
     return pimpl->scratch_bytes();
+}
+
+size_t llama_moe_bank::gpu_bytes() const {
+    return pimpl->gpu_bytes();
 }
 
 size_t llama_moe_bank::expert_bytes_per_slot() const {
