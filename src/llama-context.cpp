@@ -386,9 +386,8 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
-    cparams.moe_bank_slots       = params.moe_bank_slots;
-    cparams.moe_bank_budget_mib  = params.moe_bank_budget_mib;
-    cparams.moe_bank_gpu_prefill = model.moe_bank_gpu_prefill();
+    cparams.moe_bank_slots      = params.moe_bank_slots;
+    cparams.moe_bank_budget_mib = params.moe_bank_budget_mib;
     if (cparams.moe_bank_slots < 0) {
         throw std::runtime_error("moe_bank_slots must not be negative");
     }
@@ -401,19 +400,6 @@ llama_context::llama_context(
     }
     if ((cparams.moe_bank_slots > 0 || cparams.moe_bank_budget_mib > 0) && !model.moe_experts_ondisk()) {
         throw std::runtime_error("the MoE bank needs moe_experts_ondisk, which keeps the expert weights in the model files");
-    }
-
-    if (cparams.moe_bank_gpu_prefill) {
-        LLAMA_LOG_WARN("%s: moe_bank_gpu_prefill is experimental and unsupported: it is not faster than the CPU bank and adds a decode cost\n", __func__);
-        if (cparams.moe_bank_slots <= 0 && cparams.moe_bank_budget_mib <= 0) {
-            throw std::runtime_error("moe_bank_gpu_prefill needs the MoE bank: set moe_bank_slots or moe_bank_budget_mib");
-        }
-        if (!model.moe_experts_ondisk()) {
-            throw std::runtime_error("moe_bank_gpu_prefill needs moe_experts_ondisk: the bank keeps the experts on disk");
-        }
-        if (model.n_gpu_layers() <= 0) {
-            throw std::runtime_error("moe_bank_gpu_prefill needs GPU offload: raise -ngl");
-        }
     }
     if (cparams.moe_bank_slots > 0 || cparams.moe_bank_budget_mib > 0) {
         check_moe_bank_model_support(model);
@@ -673,11 +659,6 @@ llama_context::llama_context(
         } else if (!model.no_alloc() && cparams.moe_bank_budget_mib > 0) {
             // start from the minimum and let the budget pick the final count after the sizes are known
             moe_bank = std::make_unique<llama_moe_bank>(model, (int32_t) model.hparams.n_expert_used_max(), bank_scratch);
-        }
-
-        // allocate the device scratch before the reserve, so that the reserve sees the prefill graph
-        if (moe_bank && cparams.moe_bank_gpu_prefill) {
-            moe_bank_enable_gpu_prefill();
         }
 
         sched_reserve();
@@ -1041,7 +1022,6 @@ llama_moe_bank_memory llama_context::moe_bank_memory() const {
     if (moe_bank) {
         res.scratch = moe_bank->scratch_bytes();
         res.staging = moe_bank->staging_bytes();
-        res.gpu     = moe_bank->gpu_bytes();
     }
     return res;
 }
@@ -1050,10 +1030,10 @@ llama_moe_bank_memory llama_context::moe_bank_memory() const {
 static std::string moe_bank_memory_str(const llama_moe_bank_memory & mem) {
     const double mib = 1024.0*1024.0;
     return format("anon %.2f MiB, mapped %.2f MiB (reclaimable), lazy %.2f MiB (reclaimable),"
-            " other %.2f MiB, kv %.2f MiB, compute %.2f MiB, scratch %.2f MiB, staging %.2f MiB, gpu %.2f MiB",
+            " other %.2f MiB, kv %.2f MiB, compute %.2f MiB, scratch %.2f MiB, staging %.2f MiB",
             (double) mem.anon/mib, (double) mem.mapped/mib, (double) mem.lazy/mib,
             (double) mem.other/mib, (double) mem.kv/mib, (double) mem.compute/mib,
-            (double) mem.scratch/mib, (double) mem.staging/mib, (double) mem.gpu/mib);
+            (double) mem.scratch/mib, (double) mem.staging/mib);
 }
 
 // read a numeric memory.max, false when the file is missing or holds "max"
@@ -1155,45 +1135,6 @@ size_t llama_context::moe_bank_available_bytes(bool & is_limit) {
     return 0;
 }
 
-void llama_context::moe_bank_enable_gpu_prefill() {
-    if (!moe_bank || moe_bank->gpu_prefill()) {
-        return;
-    }
-
-    // a GPU device can hold the device scratch of one backend only
-    ggml_backend_dev_t dev = nullptr;
-    for (int32_t il = 0; il < (int32_t) model.layers.size(); ++il) {
-        const ggml_backend_dev_t layer_dev = model.dev_layer(il);
-        if (layer_dev == nullptr || ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            continue;
-        }
-        if (dev != nullptr && layer_dev != dev) {
-            throw std::runtime_error(format("moe_bank_gpu_prefill supports one GPU, layers are on %s and %s",
-                    ggml_backend_dev_name(dev), ggml_backend_dev_name(layer_dev)));
-        }
-        dev = layer_dev;
-    }
-    if (dev == nullptr) {
-        throw std::runtime_error("moe_bank_gpu_prefill is enabled, but no layer is offloaded to a GPU; raise -ngl");
-    }
-
-    ggml_backend_t backend = nullptr;
-    ggml_backend_buffer_type_t buft = nullptr;
-    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-        if (ggml_backend_get_device(backend_ptrs[i]) == dev) {
-            backend = backend_ptrs[i];
-            buft    = backend_buft[i];
-            break;
-        }
-    }
-    if (backend == nullptr) {
-        throw std::runtime_error(format("moe_bank_gpu_prefill: no backend for the offload device %s",
-                ggml_backend_dev_name(dev)));
-    }
-
-    moe_bank->enable_gpu_prefill(backend, buft);
-}
-
 void llama_context::moe_bank_apply_budget() {
     if (!moe_bank || cparams.moe_bank_slots > 0 || cparams.moe_bank_budget_mib <= 0) {
         return;
@@ -1232,10 +1173,6 @@ void llama_context::moe_bank_apply_budget() {
         const int32_t bank_scratch = (int32_t) std::min<int64_t>(model.hparams.n_expert,
                 (int64_t) std::max(cparams.n_ubatch, 1u) * model.hparams.n_expert_used_max());
         moe_bank = std::make_unique<llama_moe_bank>(model, best, bank_scratch);
-        if (cparams.moe_bank_gpu_prefill) {
-            // the reserve below builds the prefill graph, so the new bank needs its device scratch first
-            moe_bank_enable_gpu_prefill();
-        }
         // the bank tensors are read by the reserve graph, so reserve again
         sched_need_reserve = true;
         sched_reserve();
@@ -1277,9 +1214,8 @@ void llama_context::moe_bank_preflight() {
     const std::string counted = budget.avail_is_limit
             ? format("counted %.2f MiB fixed + %.2f MiB bank",
                     (double) budget.mem.fixed()/mib, (double) budget.bank/mib)
-            : format("counted %.2f MiB bank + %.2f MiB scratch + %.2f MiB staging%s, resident part already in use",
-                    (double) budget.bank/mib, (double) budget.mem.scratch/mib, (double) budget.mem.staging/mib,
-                    budget.mem.gpu ? format(" + %.2f MiB gpu", (double) budget.mem.gpu/mib).c_str() : "");
+            : format("counted %.2f MiB bank + %.2f MiB scratch + %.2f MiB staging, resident part already in use",
+                    (double) budget.bank/mib, (double) budget.mem.scratch/mib, (double) budget.mem.staging/mib);
 
     if (budget.fits()) {
         LLAMA_LOG_INFO("%s: MoE bank: %.2f MiB needed for %d slots per layer"

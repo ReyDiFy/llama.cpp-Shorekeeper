@@ -1047,7 +1047,6 @@ struct llama_model {
     bool no_alloc() const;
     bool no_host()  const;
     bool moe_experts_ondisk() const;
-    bool moe_bank_gpu_prefill() const;
 
     const llama_moe_expert_index & expert_index() const;
 

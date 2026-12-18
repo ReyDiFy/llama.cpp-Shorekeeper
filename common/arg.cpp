@@ -2809,13 +2809,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_BANK_BUDGET_MIB"));
     add_opt(common_arg(
-        {"--moe-bank-gpu-prefill"}, {"--no-moe-bank-gpu-prefill"},
-        "EXPERIMENTAL and unsupported: with a GPU offload (-ngl > 0), run the prefill expert matmuls of the offloaded layers on the GPU through the on-disk MoE bank; decode stays on the CPU (default: disabled; measured slower than the CPU bank, use -ngl 0; requires --moe-experts-ondisk and --moe-bank-slots or --moe-bank-budget-mib)",
-        [](common_params & params, bool value) {
-            params.moe_bank_gpu_prefill = value;
-        }
-    ).set_env("LLAMA_ARG_MOE_BANK_GPU_PREFILL"));
-    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

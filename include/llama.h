@@ -366,8 +366,6 @@ extern "C" {
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
         bool moe_experts_ondisk; // keep expert tensors on disk, expose an expert index (decode not implemented yet)
-        // allow GPU layers with moe_experts_ondisk: the MoE bank decodes on the CPU and may run prefill experts on the GPU
-        bool moe_bank_gpu_prefill;
     };
 
     // one expert slice of a MoE weight tensor, kept on disk by moe_experts_ondisk

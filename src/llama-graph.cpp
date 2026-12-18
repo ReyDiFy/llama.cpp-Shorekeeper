@@ -2606,9 +2606,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
-    // only GPU prefill needs the scheduler changes below; with the flag off the graph stays as it is
-    const bool bank_gpu = moe_bank != nullptr && moe_bank->gpu_prefill();
-
     // the experts of the layers kept in the model files are read into the MoE bank, see llama_moe_bank
     llama_moe_bank_layer bank_layer;
     if (moe_bank != nullptr && cache.slots == nullptr) {
@@ -2618,26 +2615,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             gate_exps    = bank_layer.gate;
             down_exps    = bank_layer.down;
             gate_up_exps = bank_layer.gate_up;
-
-            if (bank_gpu) {
-                // the bank fill reads the ids on the host
-                ggml_tensor * ids_host = selected_experts->view_src ? selected_experts->view_src : selected_experts;
-                ggml_backend_sched_set_tensor_backend(sched, ids_host, backend_cpu);
-
-                // the slot map is a host weight, keep the lookup next to the fill
-                ggml_tensor * slots_host = bank_layer.slots->view_src ? bank_layer.slots->view_src : bank_layer.slots;
-                ggml_backend_sched_set_tensor_backend(sched, slots_host, backend_cpu);
-            }
         }
     }
-
-    // decode and the CPU-resident prefill layers read the host bank, keep their experts on the CPU
-    auto force_bank_cpu = [&](ggml_tensor * t) {
-        if (bank_gpu && bank_layer.active && !bank_layer.gpu_prefill) {
-            ggml_backend_sched_set_tensor_backend(sched, t, backend_cpu);
-        }
-        return t;
-    };
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2655,7 +2634,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = force_bank_cpu(build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached)); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (gate_up_exps_b) {
@@ -2670,7 +2649,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = force_bank_cpu(build_lora_mm_id(up_exps, cur, ids, mm_ids, cached)); // [n_ff, n_expert_used, n_tokens]
+            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -2679,7 +2658,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                cur = force_bank_cpu(build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached)); // [n_ff, n_expert_used, n_tokens]
+                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2789,7 +2768,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = force_bank_cpu(build_lora_mm_id(down_exps, cur, ids, mm_ids, cached)); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {

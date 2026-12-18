@@ -18,8 +18,6 @@ bool llama_moe_bank_test_mode(const char * name);
 // the expert weights of one MoE layer, as the graph reads them from the bank
 struct llama_moe_bank_layer {
     bool active = false;
-    // prefill of an offloaded layer reads a device copy of the scratch set
-    bool gpu_prefill = false;
     ggml_tensor * up      = nullptr;
     ggml_tensor * gate    = nullptr;
     ggml_tensor * down    = nullptr;
@@ -55,11 +53,6 @@ public:
     // a new graph is being built, drop the fill points of the previous one
     void begin_graph();
 
-    // allocate device copies of the scratch set for GPU prefill
-    // throws when the allocation fails or a layer is assigned to another device
-    void enable_gpu_prefill(ggml_backend_t backend, ggml_backend_buffer_type_t buft);
-    bool gpu_prefill() const;
-
     bool is_target(const ggml_tensor * t) const;
 
     // the scheduler asks first, the user callback only gets the post call if it asked for the tensor
@@ -75,8 +68,6 @@ public:
 
     size_t bank_bytes()    const;
     size_t scratch_bytes() const;
-    // bytes of the device copies of the scratch set, 0 when GPU prefill is off
-    size_t gpu_bytes()     const;
     // bytes of all experts of one slot per layer, without the slot maps
     size_t expert_bytes_per_slot() const;
     // bytes of the direct-I/O staging of all readers

@@ -32,11 +32,10 @@ struct llama_moe_bank_memory {
     size_t compute = 0; // backend scheduler compute buffers
     size_t scratch = 0; // bank scratch
     size_t staging = 0; // bank staging
-    size_t gpu     = 0; // device copy of the bank scratch for GPU prefill
 
     // bytes that must fit in RAM for the bank to be safe
     size_t fixed() const {
-        return anon + other + kv + compute + scratch + staging + gpu;
+        return anon + other + kv + compute + scratch + staging;
     }
 };
 
@@ -57,7 +56,7 @@ struct llama_moe_bank_budget {
     }
     // allocated with the bank, but not written yet when the preflight runs
     size_t pending() const {
-        return bank + mem.scratch + mem.staging + mem.gpu;
+        return bank + mem.scratch + mem.staging;
     }
     size_t needed() const {
         return avail_is_limit ? mem.fixed() + bank : pending();
@@ -67,7 +66,7 @@ struct llama_moe_bank_budget {
     }
     // largest slot count that fits, 0 when even the fixed part does not
     int32_t select_slots() const {
-        const size_t base = avail_is_limit ? mem.fixed() : mem.scratch + mem.staging + mem.gpu;
+        const size_t base = avail_is_limit ? mem.fixed() : mem.scratch + mem.staging;
         if (per_slot == 0 || usable() <= base) {
             return 0;
         }

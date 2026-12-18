@@ -322,9 +322,6 @@ private:
     // pick the MoE bank slots from cparams.moe_bank_budget_mib, explicit moe_bank_slots wins
     void moe_bank_apply_budget();
 
-    // allocate the device scratch of the bank for the prefill of the offloaded layers
-    void moe_bank_enable_gpu_prefill();
-
     // refuse a MoE bank that does not fit the cgroup limit or the available memory
     void moe_bank_preflight();
 

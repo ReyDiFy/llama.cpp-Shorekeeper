@@ -61,7 +61,6 @@ struct llama_cparams {
 
     int32_t moe_bank_slots;
     int32_t moe_bank_budget_mib;
-    bool    moe_bank_gpu_prefill;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

@@ -16,7 +16,7 @@ llama-server -m model.gguf \
 ```
 
 - `--load-mode mmap` is explicit. It keeps the non-expert tensors mapped and leaves the expert slabs in the model file for the bank reader.
-- Keep `-ngl 0`. The bank is a CPU path; GPU prefill is experimental and not recommended.
+- Keep `-ngl 0`. The bank is a CPU path.
 - `-ub 64` is the preferred prefill setting. `-ub 32` is not a lower-memory setting: the scratch already reaches its 256-expert cap at ubatch 32 and stays at 1026 MiB for both. If prefill memory must be lower, `-ub 24` uses 769.5 MiB of scratch and measured 1.57x in the Stage 2 sweep; `-ub 16` uses 513 MiB and measured 1.35x.
 - `--moe-bank-slots 16` is the largest slot count with a usable margin on a 7.26 GiB machine. Use 12 slots for an effectively swap-free run, or 8 slots if memory is tighter.
 
@@ -40,9 +40,9 @@ The bank scratch is 256.5 MiB at ubatch 8, 513 MiB at 16, 769.5 MiB at 24 and 10
 
 Prefill is dominated by direct-I/O fill: at ubatch 64 the p480 run reads 44.6 GiB over 312 fills in about 38.5 s of a 48.5 s prefill. At ubatch 32 it reads 74.9 GiB over 624 fills, and at ubatch 16 it reads 115.2 GiB over 1248 fills. This is why ubatch aggregation, not GPU offload, is the useful optimization.
 
-## GPU prefill
+## GPU prefill history
 
-`--moe-bank-gpu-prefill` is experimental and unsupported. It is default-off and kept only in the Stage 1 history. Measured at ubatch 64 with 8 bank slots, `-ngl 4` was a 0.4% prefill tie, `-ngl 8` was 1.0% slower and `-ngl 16` was 3.1% slower; all added about 6% decode cost and 1.4 to 1.9 GiB of GTT. At ubatch 32 the GPU was 8.9 to 16.1% slower. Do not use this flag in recommended configurations.
+An experimental GPU prefill path was removed after it measured slower than the CPU bank: at ubatch 64, `-ngl 4` was a 0.4% prefill tie, `-ngl 8` was 1.0% slower and `-ngl 16` was 3.1% slower, each with about a 6% decode cost and 1.4 to 1.9 GiB of additional GTT. At ubatch 32 the GPU path was 8.9 to 16.1% slower. The code remains only in commit `89c3d1997`; the current tree has no GPU prefill path, no prefill-only offload and no GPU-resident expert bank.
 
 ## Numerical baseline
 
