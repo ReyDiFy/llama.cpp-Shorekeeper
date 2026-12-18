@@ -662,12 +662,16 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        // the prefill scratch must hold the distinct experts of one ubatch, decode needs no more than n_used
+        const int32_t bank_scratch = (int32_t) std::min<int64_t>(model.hparams.n_expert,
+                (int64_t) std::max(cparams.n_ubatch, 1u) * model.hparams.n_expert_used_max());
+
         // the model probe used by --fit has no tensor data, it only measures compute buffers
         if (!model.no_alloc() && cparams.moe_bank_slots > 0) {
-            moe_bank = std::make_unique<llama_moe_bank>(model, cparams.moe_bank_slots);
+            moe_bank = std::make_unique<llama_moe_bank>(model, cparams.moe_bank_slots, bank_scratch);
         } else if (!model.no_alloc() && cparams.moe_bank_budget_mib > 0) {
             // start from the minimum and let the budget pick the final count after the sizes are known
-            moe_bank = std::make_unique<llama_moe_bank>(model, (int32_t) model.hparams.n_expert_used_max());
+            moe_bank = std::make_unique<llama_moe_bank>(model, (int32_t) model.hparams.n_expert_used_max(), bank_scratch);
         }
 
         // allocate the device scratch before the reserve, so that the reserve sees the prefill graph
@@ -1224,7 +1228,9 @@ void llama_context::moe_bank_apply_budget() {
     if (best != moe_bank->n_slots()) {
         LLAMA_LOG_INFO("%s: MoE bank budget %d MiB selects %d slots per layer\n",
                 __func__, cparams.moe_bank_budget_mib, best);
-        moe_bank = std::make_unique<llama_moe_bank>(model, best);
+        const int32_t bank_scratch = (int32_t) std::min<int64_t>(model.hparams.n_expert,
+                (int64_t) std::max(cparams.n_ubatch, 1u) * model.hparams.n_expert_used_max());
+        moe_bank = std::make_unique<llama_moe_bank>(model, best, bank_scratch);
         if (cparams.moe_bank_gpu_prefill) {
             // the reserve below builds the prefill graph, so the new bank needs its device scratch first
             moe_bank_enable_gpu_prefill();

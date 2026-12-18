@@ -36,7 +36,8 @@ struct llama_moe_bank_layer {
 class llama_moe_bank {
 public:
     // n_slots is the number of experts the bank holds per layer, clamped to the expert count of the model
-    llama_moe_bank(const llama_model & model, int32_t n_slots);
+    // n_scratch = expert slices per prefill scratch tensor, 0 picks the decode default (64)
+    llama_moe_bank(const llama_model & model, int32_t n_slots, int32_t n_scratch = 0);
     ~llama_moe_bank();
 
     // called from build_moe_ffn: the tensors of the layer, or active = false if the bank does not cover it

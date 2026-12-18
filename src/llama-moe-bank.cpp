@@ -283,7 +283,7 @@ struct llama_moe_bank::impl {
     uint64_t prefill_fills = 0;
     int64_t  fill_us = 0;
 
-    impl(const llama_model & model, int32_t n_slots) : model(model) {
+    impl(const llama_model & model, int32_t n_slots, int32_t n_scratch_req) : model(model) {
         if (!model.moe_experts_ondisk()) {
             throw std::runtime_error("the MoE bank needs moe_experts_ondisk, which keeps the expert weights in the model files");
         }
@@ -311,7 +311,8 @@ struct llama_moe_bank::impl {
             n_slots = n_expert;
         }
         this->n_slots = n_slots;
-        n_scratch = std::min(n_expert, 64);
+        // the prefill scratch holds the distinct experts of one ubatch, decode needs no more than n_used
+        n_scratch = std::min(n_expert, n_scratch_req > 0 ? n_scratch_req : 64);
 
 #ifdef LLAMA_MOE_BANK_TESTING
         test_mode = test_parse_mode(std::getenv("LLAMA_MOE_BANK_TEST_MODE"));
@@ -1197,8 +1198,8 @@ struct llama_moe_bank::impl {
     }
 };
 
-llama_moe_bank::llama_moe_bank(const llama_model & model, int32_t n_slots) :
-    pimpl(new impl(model, n_slots)) {
+llama_moe_bank::llama_moe_bank(const llama_model & model, int32_t n_slots, int32_t n_scratch) :
+    pimpl(new impl(model, n_slots, n_scratch)) {
 }
 
 llama_moe_bank::~llama_moe_bank() = default;
