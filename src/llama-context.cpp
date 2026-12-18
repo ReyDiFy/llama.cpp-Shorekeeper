@@ -404,6 +404,7 @@ llama_context::llama_context(
     }
 
     if (cparams.moe_bank_gpu_prefill) {
+        LLAMA_LOG_WARN("%s: moe_bank_gpu_prefill is experimental and unsupported: it is not faster than the CPU bank and adds a decode cost\n", __func__);
         if (cparams.moe_bank_slots <= 0 && cparams.moe_bank_budget_mib <= 0) {
             throw std::runtime_error("moe_bank_gpu_prefill needs the MoE bank: set moe_bank_slots or moe_bank_budget_mib");
         }
