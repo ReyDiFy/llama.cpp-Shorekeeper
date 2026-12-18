@@ -22,8 +22,9 @@ D="$(cd "$(dirname "$0")" && pwd)"
 case "$TIER" in
     fast)
         FAIL=0
-        for s in verify_moe_bank_layouts.sh verify_moe_bank_mxfp4.sh verify_moe_bank_init.sh \
-                 verify_moe_bank_staging.sh verify_moe_bank.sh test_moe_bank_lru_oracle.sh; do
+        for s in verify_moe_bank_layouts.sh verify_moe_bank_mxfp4.sh verify_moe_bank_q5k.sh \
+                 verify_moe_bank_init.sh verify_moe_bank_staging.sh verify_moe_bank.sh \
+                 test_moe_bank_lru_oracle.sh; do
             echo "### $s"
             bash "$D/$s" --tier fast || FAIL=1
         done

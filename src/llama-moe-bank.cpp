@@ -153,7 +153,7 @@ bool bank_type_ok(ggml_type type) {
         return false;
     }
 #endif
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_MXFP4;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_MXFP4;
 }
 
 } // namespace

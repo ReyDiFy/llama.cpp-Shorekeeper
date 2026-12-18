@@ -37,6 +37,10 @@ GPTOSS_MODEL=... PROMPTS_DIR=... SANITIZER_TRACE_BIN=build-sanitize/bin/moe_bank
 - `verify_moe_bank_mxfp4.sh`: quantizes both fixtures to MXFP4_MOE, checks
   flag-on logits against flag-off logits, and checks that the `no-mxfp4`
   mutation is refused with the type message.
+- `verify_moe_bank_q5k.sh`: quantizes the merged fixture to Q5_K, splits it
+  into three shards, and checks the expert index and the flag-on logits
+  against flag-off across all shards. Refused Q5_K experts used to fail here
+  with the type message.
 - `verify_moe_bank_init.sh`: checks the init-time refusals (expert tensor
   override, A12, A14) and the mutation that removes each one.
 - `verify_moe_bank_staging.sh`: builds a 1-layer fixture whose expert slab is
